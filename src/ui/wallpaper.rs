@@ -1,0 +1,211 @@
+use crate::config::{expand_tilde, home_dir};
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+
+pub struct WallpaperCache {
+    cached_path: Option<PathBuf>,
+    cached_mtime: Option<SystemTime>,
+    cached_pixmap: Option<Pixmap>,
+    configured_path: Option<PathBuf>,
+}
+
+impl WallpaperCache {
+    pub fn new(configured_path: Option<PathBuf>) -> Self {
+        Self {
+            cached_path: None,
+            cached_mtime: None,
+            cached_pixmap: None,
+            configured_path,
+        }
+    }
+
+    pub fn get(&mut self) -> Option<Pixmap> {
+        let path = self.resolve_wallpaper_path()?;
+        let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        if self.cached_path.as_deref() == Some(path.as_path()) && self.cached_mtime == mtime {
+            return self.cached_pixmap.clone();
+        }
+        let pm = load_and_scale_png(&path, 960, 600);
+        self.cached_path = Some(path);
+        self.cached_mtime = mtime;
+        self.cached_pixmap = pm.clone();
+        pm
+    }
+
+    fn resolve_wallpaper_path(&self) -> Option<PathBuf> {
+        if let Some(cfg) = &self.configured_path {
+            let p = expand_tilde(cfg);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let home = home_dir();
+
+        // 1. Noctalia log (latest wallpaper path)
+        if let Some(p) = scan_noctalia_log(&home.join(".cache/noctalia/noctalia.log")) {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let noct_default = PathBuf::from("/usr/share/noctalia/assets/noctalia-wallpaper.png");
+        if noct_default.is_file() {
+            return Some(noct_default);
+        }
+
+        // 2. Hyprpaper config
+        if let Some(p) = scan_key_val_path(&home.join(".config/hypr/hyprpaper.conf"), "wallpaper") {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+
+        // 3. Waypaper config
+        if let Some(p) = scan_key_val_path(&home.join(".config/waypaper/config.ini"), "wallpaper") {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+
+        // 4. Generic Hyprland bundled wallpaper fallback
+        let hypr_wall = PathBuf::from("/usr/share/hypr/wall0.png");
+        if hypr_wall.is_file() {
+            return Some(hypr_wall);
+        }
+
+        None
+    }
+}
+
+fn scan_noctalia_log(log_path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(log_path).ok()?;
+    for line in text.lines().rev() {
+        if !line.contains("[wallpaper]") {
+            continue;
+        }
+        if let Some(idx) = line.find("path=") {
+            let raw = line[idx + 5..]
+                .split([',', ' ', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if raw.to_ascii_lowercase().ends_with(".png") {
+                return Some(PathBuf::from(raw));
+            }
+        }
+    }
+    None
+}
+
+fn scan_key_val_path(path: &Path, key: &str) -> Option<PathBuf> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                let raw = v.trim();
+                // hyprpaper uses "monitor,path"
+                let candidate = raw.rsplit(',').next().unwrap_or(raw).trim();
+                let expanded = expand_tilde(&PathBuf::from(candidate));
+                if expanded
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("png"))
+                    .unwrap_or(false)
+                {
+                    return Some(expanded);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_and_scale_png(path: &Path, max_w: u32, max_h: u32) -> Option<Pixmap> {
+    let data = fs::read(path).ok()?;
+    let mut decoder = png::Decoder::new(Cursor::new(&data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let sw = info.width;
+    let sh = info.height;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+
+    // Subsample directly during Pixmap build if image is huge (e.g., 4K wallpaper)
+    let step = ((sw / max_w).max(sh / max_h)).max(1) as usize;
+    let tw = ((sw as usize) / step).max(1) as u32;
+    let th = ((sh as usize) / step).max(1) as u32;
+
+    let mut small = Pixmap::new(tw, th)?;
+    let out = small.data_mut();
+    let sw_u = sw as usize;
+
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for y in 0..th as usize {
+                let sy = (y * step).min(sh as usize - 1);
+                for x in 0..tw as usize {
+                    let sx = (x * step).min(sw_u - 1);
+                    let si = (sy * sw_u + sx) * 4;
+                    let di = (y * tw as usize + x) * 4;
+                    if si + 3 < bytes.len() {
+                        let a = bytes[si + 3] as u16;
+                        out[di] = ((bytes[si] as u16 * a + 127) / 255) as u8;
+                        out[di + 1] = ((bytes[si + 1] as u16 * a + 127) / 255) as u8;
+                        out[di + 2] = ((bytes[si + 2] as u16 * a + 127) / 255) as u8;
+                        out[di + 3] = a as u8;
+                    }
+                }
+            }
+        }
+        png::ColorType::Rgb => {
+            for y in 0..th as usize {
+                let sy = (y * step).min(sh as usize - 1);
+                for x in 0..tw as usize {
+                    let sx = (x * step).min(sw_u - 1);
+                    let si = (sy * sw_u + sx) * 3;
+                    let di = (y * tw as usize + x) * 4;
+                    if si + 2 < bytes.len() {
+                        out[di] = bytes[si];
+                        out[di + 1] = bytes[si + 1];
+                        out[di + 2] = bytes[si + 2];
+                        out[di + 3] = 255;
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+
+    let scale = (max_w as f32 / tw as f32)
+        .min(max_h as f32 / th as f32)
+        .min(1.0);
+    if (scale - 1.0).abs() < 0.01 {
+        return Some(small);
+    }
+    let dw = (tw as f32 * scale).round().max(1.0) as u32;
+    let dh = (th as f32 * scale).round().max(1.0) as u32;
+    let mut dst = Pixmap::new(dw, dh)?;
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    dst.draw_pixmap(
+        0,
+        0,
+        small.as_ref(),
+        &paint,
+        Transform::from_scale(scale, scale),
+        None,
+    );
+    Some(dst)
+}

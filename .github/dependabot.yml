@@ -1,0 +1,51 @@
+# Обновления зависимостей — как в logpose и Escanor.
+#
+# Раз в месяц и группами: каждое предложение здесь запускает полную проверку и
+# сборку релизных бинарей, поэтому лучше одно обновление на группу, чем десяток
+# по одному. Оповещения безопасности приходят вне расписания сразу после выхода
+# исправления.
+#
+# Префикс `chore(deps)` — потому что заголовки попадают в список изменений
+# релиза, который GitHub собирает автоматически.
+
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      wayland:
+        patterns: ["wayland-*"]
+      ocr:
+        patterns: ["pure-onnx-ocr", "tract-*"]
+      graphics:
+        patterns: ["tiny-skia*", "resvg", "usvg", "fontdue", "png", "kbvm"]
+      crates:
+        patterns: ["*"]
+        exclude-patterns:
+          [
+            "wayland-*",
+            "pure-onnx-ocr",
+            "tract-*",
+            "tiny-skia*",
+            "resvg",
+            "usvg",
+            "fontdue",
+            "png",
+            "kbvm",
+          ]
+        update-types: [minor, patch]
+    open-pull-requests-limit: 3
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      actions:
+        patterns: ["*"]

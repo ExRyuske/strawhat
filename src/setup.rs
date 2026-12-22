@@ -1,0 +1,703 @@
+use crate::config::home_dir;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetCompositor {
+    HyprlandLua,
+    HyprlandConf,
+    Sway,
+    Niri,
+    Kde,
+    Gnome,
+}
+
+impl TargetCompositor {
+    pub fn parse(s: &str) -> Result<Option<Self>, String> {
+        match s.to_lowercase().as_str() {
+            "auto" => Ok(None),
+            "hyprland-lua" | "hypr-lua" => Ok(Some(Self::HyprlandLua)),
+            "hyprland-conf" | "hyprland" | "hypr" => Ok(Some(Self::HyprlandConf)),
+            "sway" => Ok(Some(Self::Sway)),
+            "niri" => Ok(Some(Self::Niri)),
+            "kde" | "plasma" => Ok(Some(Self::Kde)),
+            "gnome" => Ok(Some(Self::Gnome)),
+            other => Err(format!(
+                "unknown compositor '{other}' (expected: auto, hyprland-lua, hyprland-conf, sway, niri, kde, gnome)"
+            )),
+        }
+    }
+
+    pub fn detect() -> Self {
+        let cfg = config_home();
+        if cfg.join("hypr/hyprland.lua").is_file() {
+            return Self::HyprlandLua;
+        }
+        if cfg.join("hypr/hyprland.conf").is_file()
+            || env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        {
+            return Self::HyprlandConf;
+        }
+        if env::var_os("SWAYSOCK").is_some() || cfg.join("sway/config").is_file() {
+            return Self::Sway;
+        }
+        if env::var_os("NIRI_SOCKET").is_some() || cfg.join("niri/config.kdl").is_file() {
+            return Self::Niri;
+        }
+        let desktop = env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_lowercase();
+        if desktop.contains("kde") || desktop.contains("plasma") {
+            return Self::Kde;
+        }
+        if desktop.contains("gnome") {
+            return Self::Gnome;
+        }
+        Self::HyprlandLua
+    }
+}
+
+fn config_home() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"))
+}
+
+pub fn resolved_bin_path() -> String {
+    if let Ok(exe) = env::current_exe() {
+        let canon = fs::canonicalize(&exe).unwrap_or(exe);
+        let s = canon.to_string_lossy().to_string();
+        if s == "/usr/bin/strawhat" || s == "/usr/local/bin/strawhat" {
+            return "strawhat".to_string();
+        }
+        return s;
+    }
+    "strawhat".to_string()
+}
+
+pub fn render_hyprland_lua(bin: &str, floating_mode: bool) -> String {
+    let bin_esc = bin.replace('\\', "\\\\").replace('"', "\\\"");
+    let window_mgmt = if floating_mode {
+        r#"
+-- 5. Windows-style non-tiling floating window management
+hl.unbind("SUPER + Left")
+hl.unbind("SUPER + Right")
+hl.unbind("SUPER + Up")
+hl.unbind("SUPER + Down")
+hl.unbind("ALT + Tab")
+
+hl.config({
+    general = {
+        resize_on_border = true,
+        extend_border_grab_area = 12,
+        snap = {
+            enabled = true,
+            window_gap = 10,
+            monitor_gap = 10,
+            border_overlap = false,
+            respect_gaps = true,
+        },
+    },
+    input = {
+        follow_mouse = 2,
+        float_switch_override_focus = 0,
+    },
+    misc = {
+        new_float_force_onscreen = true,
+    },
+    layers = {
+        allow_new_top_layers_over_existing_fullscreen = true,
+    },
+})
+
+hl.window_rule({
+    name = "strawhat-float-default",
+    match = { class = ".*" },
+    float = true,
+})
+
+-- Windows Aero Snap, Maximize / Restore / Minimize & Alt+Tab raise
+hl.bind("SUPER + Left",  hl.dsp.exec_cmd(strawhat_bin .. " window snap-left"))
+hl.bind("SUPER + Right", hl.dsp.exec_cmd(strawhat_bin .. " window snap-right"))
+hl.bind("SUPER + Up",    hl.dsp.exec_cmd(strawhat_bin .. " window maximize"))
+hl.bind("SUPER + Down",  hl.dsp.exec_cmd(strawhat_bin .. " window restore-or-minimize"))
+hl.bind("ALT + Tab",     hl.dsp.exec_cmd(strawhat_bin .. " window cycle"))
+
+-- Snap floating window to screen edge/corner when finishing SUPER + LMB drag
+hl.bind("SUPER + mouse:272", hl.dsp.exec_cmd(strawhat_bin .. " window snap-at-cursor"), { release = true, non_consuming = true })
+
+-- Native minimize button hook (GTK/Firefox/Brave/Qt CSD)
+hl.on("window.minimize", function(win)
+    if win and win.address then
+        hl.exec_cmd(strawhat_bin .. " window minimize-id " .. win.address)
+    end
+end)
+
+-- 6. Native compositor titlebars (hyprbars) embedded inside non-CSD windows
+local hyprbars_so = os.getenv("HOME") .. "/.local/lib/strawhat/hyprbars.so"
+local f_hb = io.open(hyprbars_so, "r")
+if f_hb then
+    f_hb:close()
+    pcall(hl.plugin.load, hyprbars_so)
+end
+if hl.plugin and hl.plugin.hyprbars then
+    hl.config({
+        plugin = {
+            hyprbars = {
+                enabled = true,
+                bar_height = 28,
+                bar_color = "rgb(20222b)",
+                col = { text = "rgb(e6eaf4)" },
+                bar_text_size = 11,
+                bar_text_font = "DejaVu Sans",
+                bar_text_align = "left",
+                bar_part_of_window = true,
+                bar_precedence_over_border = true,
+                bar_buttons_alignment = "right",
+                bar_padding = 10,
+                bar_button_padding = 6,
+                on_double_click = strawhat_bin .. " window maximize-id %WIN%",
+            },
+        },
+    })
+    hl.plugin.hyprbars.add_button({
+        bg_color = "rgb(e05b5b)",
+        fg_color = "rgb(ffffff)",
+        size = 18,
+        icon = "×",
+        action = strawhat_bin .. " window close-id %WIN%",
+    })
+    hl.plugin.hyprbars.add_button({
+        bg_color = "rgb(3c4152)",
+        fg_color = "rgb(e6eaf4)",
+        size = 18,
+        icon = "□",
+        action = strawhat_bin .. " window maximize-id %WIN%",
+    })
+    hl.plugin.hyprbars.add_button({
+        bg_color = "rgb(3c4152)",
+        fg_color = "rgb(e6eaf4)",
+        size = 18,
+        icon = "−",
+        action = strawhat_bin .. " window minimize-id %WIN%",
+    })
+    hl.window_rule({
+        name = "strawhat-hyprbars-skip-csd",
+        match = { class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen.*|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|cursor.*|windsurf.*|zed.*|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|thunar|gedit|gnome-.*|gtk.*|pavucontrol|blueman-manager|bottles|flatseal|loupe|evince|papers)$" },
+        ["hyprbars:no_bar"] = true,
+    })
+end
+"#
+        .to_string()
+    } else {
+        String::new()
+    };
+    format!(
+        r#"-- Generated by `strawhat setup`
+-- Universal desktop UX: GNOME-like multi-workspace Overview/App Grid, Windows-style floating windows, KDE drag/resize, cursor zoom, screenshot.
+
+local strawhat_bin = "{bin_esc}"
+
+-- Remove conflicting default bindings if present
+hl.unbind("SUPER + mouse:272")
+hl.unbind("SUPER + mouse:273")
+hl.unbind("SUPER + mouse_down")
+hl.unbind("SUPER + mouse_up")
+hl.unbind("SUPER + SHIFT + S")
+
+-- 1. SUPER tap -> Overview (workspaces + windows + search); double-tap SUPER -> App Grid
+hl.bind("SUPER + Super_L", hl.dsp.exec_cmd(strawhat_bin .. " super"), {{ release = true }})
+
+-- 2. KDE-style SUPER + LMB move, SUPER + RMB resize (native compositor path)
+hl.bind("SUPER + mouse:272", hl.dsp.window.drag())
+hl.bind("SUPER + mouse:273", hl.dsp.window.resize())
+
+-- 3. Smooth cursor zoom with SUPER + Mouse Wheel (middle click resets zoom)
+hl.curve("strawhatZoom", {{ type = "bezier", points = {{ {{0.23, 1}}, {{0.32, 1}} }} }})
+hl.config({{
+    binds = {{ scroll_event_delay = 0 }},
+    cursor = {{ zoom_rigid = false, zoom_detached_camera = false }},
+}})
+hl.animation({{ leaf = "zoomFactor", enabled = true, speed = 3, bezier = "strawhatZoom" }})
+hl.bind("SUPER + mouse_up",   hl.dsp.exec_cmd(strawhat_bin .. " zoom in"))
+hl.bind("SUPER + mouse_down", hl.dsp.exec_cmd(strawhat_bin .. " zoom out"))
+hl.bind("SUPER + mouse:274",  hl.dsp.exec_cmd(strawhat_bin .. " zoom reset"))
+
+-- 4. Windows-style region screenshot (with drawing & OCR) -> clipboard + Pictures/Screenshots
+hl.unbind("SUPER + SHIFT + T")
+hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd(strawhat_bin .. " screenshot"))
+hl.bind("SUPER + SHIFT + T", hl.dsp.exec_cmd(strawhat_bin .. " screenshot ocr"))
+{window_mgmt}
+-- Keep strawhat overlay animations instant and crisp
+hl.layer_rule({{
+    name = "strawhat-overlay",
+    match = {{ namespace = "^strawhat-" }},
+    no_anim = true,
+}})
+
+-- Start strawhat daemon with Hyprland
+hl.on("hyprland.start", function()
+    hl.exec_cmd(strawhat_bin .. " daemon")
+end)
+"#
+    )
+}
+
+pub fn render_hyprland_conf(bin: &str, floating_mode: bool) -> String {
+    let window_mgmt = if floating_mode {
+        r#"
+# 5. Windows-style non-tiling floating window management
+unbind = SUPER, Left
+unbind = SUPER, Right
+unbind = SUPER, Up
+unbind = SUPER, Down
+unbind = ALT, Tab
+
+general {
+    resize_on_border = true
+    extend_border_grab_area = 12
+    snap {
+        enabled = true
+        window_gap = 10
+        monitor_gap = 10
+        border_overlap = false
+        respect_gaps = true
+    }
+}
+input {
+    follow_mouse = 2
+    float_switch_override_focus = 0
+}
+misc {
+    new_float_force_onscreen = true
+}
+
+windowrulev2 = float, class:.*
+
+bind = SUPER, Left,  exec, $strawhat window snap-left
+bind = SUPER, Right, exec, $strawhat window snap-right
+bind = SUPER, Up,    exec, $strawhat window maximize
+bind = SUPER, Down,  exec, $strawhat window restore-or-minimize
+bind = ALT, Tab,     exec, $strawhat window cycle
+"#
+        .to_string()
+    } else {
+        String::new()
+    };
+    format!(
+        r#"# Generated by `strawhat setup`
+
+$strawhat = {bin}
+
+# Remove conflicting defaults if present
+unbind = SUPER, mouse:272
+unbind = SUPER, mouse:273
+unbind = SUPER, mouse_down
+unbind = SUPER, mouse_up
+unbind = SUPER SHIFT, S
+
+# 1. SUPER tap -> Overview; double-tap -> App Grid
+bindr = SUPER, Super_L, exec, $strawhat super
+
+# 2. KDE-style move/resize (native compositor path)
+bindm = SUPER, mouse:272, movewindow
+bindm = SUPER, mouse:273, resizewindow
+
+# 3. Smooth cursor zoom with SUPER + Mouse Wheel
+binds {{
+    scroll_event_delay = 0
+}}
+cursor {{
+    zoom_rigid = false
+    zoom_detached_camera = false
+}}
+animation = zoomFactor, 1, 3, default
+bind = SUPER, mouse_up, exec, $strawhat zoom in
+bind = SUPER, mouse_down, exec, $strawhat zoom out
+bind = SUPER, mouse:274, exec, $strawhat zoom reset
+
+# 4. Windows-style region screenshot -> clipboard + Pictures/Screenshots
+bind = SUPER SHIFT, S, exec, $strawhat screenshot
+{window_mgmt}
+# Instant overlay without compositor fade/slide artifacts
+layerrule = noanim, ^strawhat-
+
+# Start daemon
+exec-once = $strawhat daemon
+"#
+    )
+}
+
+pub fn render_sway_conf(bin: &str, floating_mode: bool) -> String {
+    let window_mgmt = if floating_mode {
+        format!(
+            r#"
+# 5. Windows-style non-tiling floating window management
+default_border normal 2
+for_window [app_id=".*"] floating enable
+for_window [class=".*"] floating enable
+focus_follows_mouse no
+
+bindsym Mod4+Left  exec {bin} window snap-left
+bindsym Mod4+Right exec {bin} window snap-right
+bindsym Mod4+Up    exec {bin} window maximize
+bindsym Mod4+Down  exec {bin} window restore-or-minimize
+bindsym Mod1+Tab   exec {bin} window cycle
+"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"# Generated by `strawhat setup`
+# Include in ~/.config/sway/config via: include ~/.config/sway/strawhat.conf
+
+# 1. SUPER tap -> Overview; double-tap -> App Grid
+bindsym --release Mod4+Super_L exec {bin} super
+
+# 2. KDE-style move/resize (native Sway)
+floating_modifier Mod4 normal
+
+# 3. Zoom with SUPER + Mouse Wheel (uses strawhat magnifier fallback on Sway)
+bindsym Mod4+button4 exec {bin} zoom in
+bindsym Mod4+button5 exec {bin} zoom out
+bindsym Mod4+button2 exec {bin} zoom reset
+
+# 4. Windows-style region screenshot -> clipboard + Pictures/Screenshots
+bindsym Mod4+Shift+s exec {bin} screenshot
+{window_mgmt}
+# Start daemon
+exec {bin} daemon
+"#
+    )
+}
+
+pub fn render_niri_kdl(bin: &str) -> String {
+    format!(
+        r#"// Generated by `strawhat setup`
+// Include or paste into ~/.config/niri/config.kdl
+
+spawn-at-startup "{bin}" "daemon"
+
+binds {{
+    Mod+Shift+S {{ spawn "{bin}" "screenshot"; }}
+    Mod+Space   {{ spawn "{bin}" "super"; }}
+    Mod+WheelScrollUp   cooldown-ms=0 {{ spawn "{bin}" "zoom" "in"; }}
+    Mod+WheelScrollDown cooldown-ms=0 {{ spawn "{bin}" "zoom" "out"; }}
+    Mod+MouseMiddle     {{ spawn "{bin}" "zoom" "reset"; }}
+}}
+"#
+    )
+}
+
+pub fn render_desktop_instructions(target: TargetCompositor, bin: &str) -> String {
+    match target {
+        TargetCompositor::Kde => format!(
+            r#"# KDE Plasma setup for strawhat
+# Autostart daemon via ~/.config/autostart/strawhat.desktop:
+#   Exec={bin} daemon
+#
+# Recommended shortcuts (System Settings -> Shortcuts -> Custom Commands):
+#   Overview / App Grid: {bin} super
+#   Region Screenshot:   {bin} screenshot  (Meta+Shift+S)
+#   Zoom In / Out:       KDE native Meta+= / Meta+- (or bind {bin} zoom in/out)
+#   Move / Resize:       KDE native Meta+LMB / Meta+RMB (already built-in!)
+"#
+        ),
+        TargetCompositor::Gnome => format!(
+            r#"# GNOME setup for strawhat
+# Autostart daemon via ~/.config/autostart/strawhat.desktop:
+#   Exec={bin} daemon
+#
+# Notes:
+#   - Overview / App Grid: GNOME native Super (or bind {bin} super to a custom key)
+#   - Move / Resize:       gsettings set org.gnome.desktop.wm.preferences mouse-button-modifier '<Super>'
+#   - Zoom:                {bin} zoom in / out (uses org.gnome.desktop.a11y.magnifier)
+#   - Region Screenshot:   bind Super+Shift+S -> {bin} screenshot
+"#
+        ),
+        _ => String::new(),
+    }
+}
+
+pub fn run_setup(compositor_arg: &str, mode_arg: &str, apply: bool) -> Result<(), String> {
+    let floating_mode = match mode_arg.to_lowercase().as_str() {
+        "floating" | "windows" => true,
+        "tiling" => false,
+        other => {
+            return Err(format!(
+                "unknown mode '{other}' (expected: floating, tiling)"
+            ));
+        }
+    };
+    let target = TargetCompositor::parse(compositor_arg)?.unwrap_or_else(TargetCompositor::detect);
+    let bin = resolved_bin_path();
+    let cfg = config_home();
+
+    match target {
+        TargetCompositor::HyprlandLua => {
+            let content = render_hyprland_lua(&bin, floating_mode);
+            if !apply {
+                print!("{content}");
+                return Ok(());
+            }
+            let dest = cfg.join("hypr/config/strawhat.lua");
+            write_file_parent(&dest, &content)?;
+            let main_lua = cfg.join("hypr/hyprland.lua");
+            ensure_line_in_file(
+                &main_lua,
+                "config.strawhat",
+                "\n-- Strawhat desktop UX\nrequire(\"config.strawhat\")\n",
+                "hyprland.lua.bak.strawhat",
+            )?;
+            println!("Installed Hyprland Lua config: {}", dest.display());
+            println!("Updated: {}", main_lua.display());
+            if floating_mode {
+                enable_csd_window_buttons();
+                set_suppress_maximize_disabled(&cfg.join("hypr/config/windowrules.lua"), true);
+            } else {
+                set_suppress_maximize_disabled(&cfg.join("hypr/config/windowrules.lua"), false);
+            }
+            println!("Run `hyprctl reload` to activate keybinds.");
+        }
+        TargetCompositor::HyprlandConf => {
+            let content = render_hyprland_conf(&bin, floating_mode);
+            if !apply {
+                print!("{content}");
+                return Ok(());
+            }
+            let dest = cfg.join("hypr/strawhat.conf");
+            write_file_parent(&dest, &content)?;
+            let main_conf = cfg.join("hypr/hyprland.conf");
+            ensure_line_in_file(
+                &main_conf,
+                "strawhat.conf",
+                &format!("\n# Strawhat desktop UX\nsource = {}\n", dest.display()),
+                "hyprland.conf.bak.strawhat",
+            )?;
+            println!("Installed Hyprland config: {}", dest.display());
+            println!("Updated: {}", main_conf.display());
+            if floating_mode {
+                enable_csd_window_buttons();
+            }
+            println!("Run `hyprctl reload` to activate keybinds.");
+        }
+        TargetCompositor::Sway => {
+            let content = render_sway_conf(&bin, floating_mode);
+            if !apply {
+                print!("{content}");
+                return Ok(());
+            }
+            let dest = cfg.join("sway/strawhat.conf");
+            write_file_parent(&dest, &content)?;
+            let main_conf = cfg.join("sway/config");
+            ensure_line_in_file(
+                &main_conf,
+                "strawhat.conf",
+                &format!("\ninclude {}\n", dest.display()),
+                "config.bak.strawhat",
+            )?;
+            if floating_mode {
+                enable_csd_window_buttons();
+            }
+            println!("Installed Sway config: {}", dest.display());
+        }
+        TargetCompositor::Niri => {
+            let content = render_niri_kdl(&bin);
+            if !apply {
+                print!("{content}");
+                return Ok(());
+            }
+            let dest = cfg.join("niri/strawhat.kdl");
+            write_file_parent(&dest, &content)?;
+            if floating_mode {
+                enable_csd_window_buttons();
+            }
+            println!("Installed Niri snippet: {}", dest.display());
+            println!("Add its contents or include it from ~/.config/niri/config.kdl.");
+        }
+        TargetCompositor::Kde | TargetCompositor::Gnome => {
+            let content = render_desktop_instructions(target, &bin);
+            if !apply {
+                print!("{content}");
+                return Ok(());
+            }
+            let desktop_path = cfg.join("autostart/strawhat.desktop");
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nName=Strawhat\nExec={bin} daemon\nX-GNOME-Autostart-enabled=true\n"
+            );
+            write_file_parent(&desktop_path, &entry)?;
+            if floating_mode && target == TargetCompositor::Gnome {
+                enable_csd_window_buttons();
+            }
+            println!("Installed autostart entry: {}", desktop_path.display());
+            print!("{content}");
+        }
+    }
+    Ok(())
+}
+
+fn write_file_parent(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+    }
+    fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn ensure_line_in_file(
+    main_path: &Path,
+    marker: &str,
+    snippet: &str,
+    backup_name: &str,
+) -> Result<(), String> {
+    if !main_path.is_file() {
+        return Ok(());
+    }
+    let existing = fs::read_to_string(main_path)
+        .map_err(|e| format!("failed to read {}: {e}", main_path.display()))?;
+    if existing.contains(marker) {
+        return Ok(());
+    }
+    let backup = main_path.with_file_name(backup_name);
+    if !backup.exists() {
+        let _ = fs::copy(main_path, &backup);
+    }
+    let updated = format!("{existing}{snippet}");
+    fs::write(main_path, updated)
+        .map_err(|e| format!("failed to update {}: {e}", main_path.display()))
+}
+
+fn set_suppress_maximize_disabled(path: &Path, disable: bool) {
+    let backup = path.with_file_name("windowrules.lua.bak.strawhat");
+    if !disable {
+        if backup.is_file() {
+            let _ = fs::copy(&backup, path);
+        }
+        return;
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return;
+    };
+    if !content.contains("suppress-maximize-events")
+        || !content.contains("suppress_event = \"maximize\"")
+    {
+        return;
+    }
+    let mut out = String::with_capacity(content.len() + 32);
+    let mut in_rule = false;
+    let mut changed = false;
+    let mut already_disabled = false;
+    for line in content.lines() {
+        if line.contains("suppress-maximize-events") {
+            in_rule = true;
+            already_disabled = false;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_rule {
+            if line.contains("enabled = false") {
+                already_disabled = true;
+            }
+            if line.trim().starts_with("})") {
+                if !already_disabled {
+                    out.push_str("    enabled = false,\n");
+                    changed = true;
+                }
+                in_rule = false;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if changed {
+        if !backup.exists() {
+            let _ = fs::copy(path, &backup);
+        }
+        let _ = fs::write(path, out);
+        println!(
+            "Disabled suppress-maximize-events in {} (backup saved)",
+            path.display()
+        );
+    }
+}
+
+fn enable_csd_window_buttons() {
+    let _ = std::process::Command::new("gsettings")
+        .args([
+            "set",
+            "org.gnome.desktop.wm.preferences",
+            "button-layout",
+            ":minimize,maximize,close",
+        ])
+        .status();
+    let cfg = config_home();
+    for rel in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+        let path = cfg.join(rel);
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut lines: Vec<String> = Vec::new();
+        let mut updated = false;
+        for line in content.lines() {
+            if line.trim_start().starts_with("gtk-decoration-layout=") {
+                lines.push("gtk-decoration-layout=:minimize,maximize,close".to_string());
+                updated = true;
+            } else {
+                lines.push(line.to_string());
+            }
+        }
+        if !updated {
+            lines.push("gtk-decoration-layout=:minimize,maximize,close".to_string());
+        }
+        let _ = fs::write(&path, format!("{}\n", lines.join("\n")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_expected_configs() {
+        let lua = render_hyprland_lua("/home/u/.local/bin/strawhat", true);
+        assert!(lua.contains("hl.unbind(\"SUPER + mouse_down\")"));
+        assert!(lua.contains("hl.unbind(\"SUPER + SHIFT + S\")"));
+        assert!(lua.contains("release = true"));
+        assert!(lua.contains("hl.dsp.window.drag()"));
+        assert!(lua.contains("hl.dsp.window.resize()"));
+        assert!(lua.contains("strawhatZoom"));
+        assert!(lua.contains("strawhat-float-default"));
+        assert!(lua.contains("follow_mouse = 2"));
+        assert!(lua.contains("window snap-left"));
+        assert!(lua.contains("hl.plugin.hyprbars.add_button"));
+        assert!(lua.contains("strawhat-hyprbars-skip-csd"));
+        assert!(lua.contains("window close-id %WIN%"));
+        assert!(lua.contains("window maximize-id %WIN%"));
+        assert!(lua.contains("window minimize-id %WIN%"));
+        assert!(lua.contains("allow_new_top_layers_over_existing_fullscreen = true"));
+        assert!(lua.contains("zoom_detached_camera = false"));
+        assert!(lua.contains("SUPER + mouse_up\",   hl.dsp.exec_cmd(strawhat_bin .. \" zoom in\")"));
+        assert!(lua.contains("brave.*"));
+
+        let lua_tile = render_hyprland_lua("strawhat", false);
+        assert!(!lua_tile.contains("strawhat-float-default"));
+        assert!(!lua_tile.contains("hyprbars"));
+
+        let conf = render_hyprland_conf("strawhat", true);
+        assert!(conf.contains("bindr = SUPER, Super_L"));
+        assert!(conf.contains("bindm = SUPER, mouse:272, movewindow"));
+        assert!(conf.contains("windowrulev2 = float, class:.*"));
+
+        let sway = render_sway_conf("strawhat", true);
+        assert!(sway.contains("floating_modifier Mod4 normal"));
+        assert!(sway.contains("floating enable"));
+        assert!(sway.contains("default_border normal 2"));
+
+        let niri = render_niri_kdl("strawhat");
+        assert!(niri.contains("spawn-at-startup"));
+    }
+}

@@ -1,0 +1,34 @@
+[package]
+name = "strawhat"
+version = "0.1.0"
+edition = "2021"
+description = "Universal pure-Rust Wayland desktop UX daemon (Overview, App Grid, Dock, Floating WM, Zoom, Screenshot & PP-OCRv5)"
+repository = "https://github.com/ExRyuske/strawhat"
+license = "GPL-3.0-or-later"
+keywords = ["wayland", "hyprland", "overview", "screenshot", "ocr"]
+categories = ["gui", "command-line-utilities"]
+
+[[bin]]
+name = "strawhat"
+path = "src/main.rs"
+
+[dependencies]
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+tiny-skia = "0.12.0"
+fontdue = "0.9.5"
+kbvm = "0.2.0"
+resvg = { version = "0.51.0", default-features = false }
+png = "0.18.1"
+memmap2 = "0.9.12"
+rustix = { version = "1.1.7", features = ["fs", "mm", "event", "process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+pure-onnx-ocr = "0.3.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1
