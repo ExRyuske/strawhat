@@ -1,6 +1,6 @@
 [package]
 name = "strawhat"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Universal pure-Rust Wayland desktop UX daemon (Overview, App Grid, Dock, Floating WM, Zoom, Screenshot & PP-OCRv5)"
 repository = "https://github.com/ExRyuske/strawhat"
