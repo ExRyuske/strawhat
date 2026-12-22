@@ -407,7 +407,7 @@ impl ScreenshotState {
                             sw,
                             sh,
                             s,
-                            Color::from_rgba8(56, 201, 168, 255),
+                            theme::accent(),
                             &format!("OCR  {sw} × {sh}"),
                             text,
                         );
@@ -435,7 +435,7 @@ impl ScreenshotState {
                     h as f32 - 2.0,
                     0.0,
                     2.0 * s,
-                    Color::from_rgba8(91, 156, 246, 110),
+                    theme::accent_alpha(110),
                 );
             }
         }
@@ -502,7 +502,7 @@ impl ScreenshotState {
             total_w,
             bar_h,
             bar_h * 0.5,
-            Color::from_rgba8(24, 26, 34, 244),
+            theme::dock_bg(),
         );
         stroke_rounded_rect(
             pixmap,
@@ -535,13 +535,13 @@ impl ScreenshotState {
                 grip_rect.w,
                 grip_rect.h,
                 grip_w * 0.5,
-                Color::from_rgba8(255, 255, 255, 26),
+                theme::hover_overlay(),
             );
         }
         let dot_color = if grip_active {
-            Color::WHITE
+            theme::text()
         } else {
-            Color::from_rgba8(152, 160, 180, 195)
+            theme::text_muted()
         };
         let mut dots_paint = Paint::default();
         dots_paint.set_color(dot_color);
@@ -580,20 +580,24 @@ impl ScreenshotState {
                 if tool == ScreenshotTool::Ocr {
                     Color::from_rgba8(40, 152, 128, 245)
                 } else {
-                    Color::from_rgba8(68, 122, 210, 245)
+                    theme::accent()
                 }
             } else if hovered {
-                Color::from_rgba8(255, 255, 255, 36)
+                theme::hover_overlay()
             } else {
                 Color::TRANSPARENT
             };
             if active || hovered {
                 fill_rounded_rect(pixmap, rect.x, rect.y, rect.w, rect.h, btn_sz * 0.5, bg);
             }
-            let fg = if active || hovered {
+            let fg = if active && tool == ScreenshotTool::Ocr {
                 Color::WHITE
+            } else if active {
+                theme::accent_fg()
+            } else if hovered {
+                theme::text()
             } else {
-                Color::from_rgba8(218, 224, 238, 240)
+                theme::text_muted()
             };
             let icx = rect.x + rect.w * 0.5;
             let icy = rect.y + rect.h * 0.5;
@@ -617,7 +621,7 @@ impl ScreenshotState {
             cy - 11.0 * s,
             1.0 * s,
             22.0 * s,
-            Color::from_rgba8(255, 255, 255, 42),
+            theme::border_subtle(),
         );
         cx += 9.0 * s;
 
@@ -656,7 +660,7 @@ impl ScreenshotState {
                     21.0 * s,
                     10.5 * s,
                     2.0 * s,
-                    Color::WHITE,
+                    theme::text(),
                 );
             } else if hovered {
                 stroke_rounded_rect(
@@ -667,7 +671,7 @@ impl ScreenshotState {
                     21.0 * s,
                     10.5 * s,
                     1.2 * s,
-                    Color::from_rgba8(255, 255, 255, 140),
+                    theme::text_muted(),
                 );
             }
             self.toolbar_hits.push((rect, hit));
@@ -682,7 +686,7 @@ impl ScreenshotState {
             cy - 11.0 * s,
             1.0 * s,
             22.0 * s,
-            Color::from_rgba8(255, 255, 255, 42),
+            theme::border_subtle(),
         );
         cx += 9.0 * s;
 
@@ -703,13 +707,13 @@ impl ScreenshotState {
                     rect.w,
                     rect.h,
                     btn_sz * 0.5,
-                    Color::from_rgba8(255, 255, 255, 36),
+                    theme::hover_overlay(),
                 );
             }
             let fg = if hovered {
-                Color::WHITE
+                theme::text()
             } else {
-                Color::from_rgba8(218, 224, 238, 240)
+                theme::text_muted()
             };
             let icx = rect.x + rect.w * 0.5;
             let icy = rect.y + rect.h * 0.5;
@@ -756,19 +760,11 @@ impl ScreenshotState {
                 tri.close();
 
                 draw_shadow_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 3);
-                fill_rounded_rect(
-                    pixmap,
-                    tx,
-                    ty,
-                    tw,
-                    th,
-                    8.0 * s,
-                    Color::from_rgba8(20, 22, 30, 246),
-                );
+                fill_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, theme::surface());
                 stroke_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 1.0 * s, theme::border());
                 if let Some(p) = tri.finish() {
                     let mut paint = Paint::default();
-                    paint.set_color(Color::from_rgba8(20, 22, 30, 246));
+                    paint.set_color(theme::surface());
                     paint.anti_alias = true;
                     pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
                 }
@@ -1185,7 +1181,7 @@ fn draw_selection_frame(
         badge_w,
         badge_h,
         badge_h * 0.5,
-        Color::from_rgba8(24, 25, 32, 238),
+        theme::dock_bg(),
     );
     stroke_rounded_rect(
         pixmap,

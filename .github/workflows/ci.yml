@@ -151,7 +151,7 @@ jobs:
           cp install.sh "dist/stage/$pkg/install.sh"
           cp LICENSE README.md README.ru.md "dist/stage/$pkg/"
           cp assets/fonts/LICENSE-DejaVu.txt "dist/stage/$pkg/LICENSE-DejaVu.txt"
-          tar -C "dist/stage/$pkg" -czf "dist/${pkg}.tar.gz" .
+          tar -C "dist/stage/$pkg" -czf "dist/${pkg}.tar.gz" strawhat install.sh LICENSE README.md README.ru.md LICENSE-DejaVu.txt
           rm -rf dist/stage
           (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
       - uses: actions/upload-artifact@v7

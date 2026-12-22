@@ -23,6 +23,7 @@ pub struct Config {
     pub dock_pinned_initialized: bool,
     pub hidden_apps: Vec<String>,
     pub ui_scale: Option<f32>,
+    pub follow_system_theme: bool,
 }
 
 impl Default for Config {
@@ -45,6 +46,7 @@ impl Default for Config {
             dock_pinned_initialized: false,
             hidden_apps: Vec::new(),
             ui_scale: None,
+            follow_system_theme: true,
         }
     }
 }

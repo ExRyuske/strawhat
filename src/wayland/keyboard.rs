@@ -32,6 +32,7 @@ pub enum KeyAction {
     Home,
     End,
     SuperTap,
+    SuperReleased,
     ScreenshotRegion,
     ScreenshotOcr,
     Char(String),
@@ -99,8 +100,12 @@ impl KeyboardState {
         self.super_down_alone = false;
     }
 
+    pub fn is_super_down(&self) -> bool {
+        self.components.mods.contains(ModifierMask::SUPER)
+    }
+
     pub fn on_key(&mut self, evdev_code: u32, pressed: bool) -> Option<KeyAction> {
-        // Track standalone Super (Meta) tap: 125 = KEY_LEFTMETA, 126 = KEY_RIGHTMETA
+        // Track standalone Super (Meta) tap or release: 125 = KEY_LEFTMETA, 126 = KEY_RIGHTMETA
         if evdev_code == 125 || evdev_code == 126 {
             if pressed {
                 self.super_down_alone = true;
@@ -109,7 +114,7 @@ impl KeyboardState {
                 self.super_down_alone = false;
                 return Some(KeyAction::SuperTap);
             } else {
-                return None;
+                return Some(KeyAction::SuperReleased);
             }
         }
 

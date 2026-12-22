@@ -1,8 +1,6 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # strawhat
 
-Universal lightweight pure-Rust Wayland desktop UX daemon and CLI for Hyprland, Sway, Niri, and other Wayland compositors supporting standard protocols.
+Universal lightweight Rust Wayland desktop UX daemon and CLI for Wayland compositors supporting standard protocols.
 
 [Русский](README.ru.md)
 
@@ -12,12 +10,6 @@ From GitHub Releases (one command):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh | bash
-```
-
-From a local checkout or extracted release archive:
-
-```bash
-./install.sh
 ```
 
 [install.sh](install.sh) automatically:
@@ -37,24 +29,25 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 ## Architecture
 
 - **Minimal runtime dependencies**: static musl release binaries have no dependency on GTK, Qt, `libwayland-client`, `libxkbcommon`, GPU drivers, or `libonnxruntime`.
-- **Consistent UI everywhere**: GNOME-inspired dark vector interface rendered with `tiny-skia` + `fontdue` and bundled `DejaVuSans` / `DejaVuSans-Bold` fonts (Latin + Cyrillic).
+- **Consistent UI everywhere**: vector interface rendered with `tiny-skia` + `fontdue` and bundled `DejaVuSans` / `DejaVuSans-Bold` fonts (Latin + Cyrillic), automatically following system theme and accent colors (`GTK4`/`GTK3` CSS including Noctalia/Matugen/Pywal `@import`s, KDE `kdeglobals`, and GNOME `gsettings`; disable with `"follow_system_theme": false`).
 - **Zero idle overhead**: when overlays are closed and the dock is auto-hidden, the event loop sleeps indefinitely in `poll()`. Neural OCR runs in a short-lived `strawhat ocr-worker` subprocess so models never stay resident in daemon RAM.
 - **Standard Wayland protocols**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1` (fallback: `zwlr_screencopy_manager_v1`), `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_manager_v1`, `ext_data_control_v1` (fallback: `zwlr_data_control_v1` and `wl-copy`), `ext_workspace_manager_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
 
 ## Features
 
 1. **GNOME-style Overview, App Grid, Search & Dock (`SUPER`)**
-   - Single-tap `SUPER`: horizontal carousel of all workspaces with live window previews, top thumbnail strip, drag-and-drop windows across workspaces, and minimized window badges.
+   - Single-tap `SUPER`: horizontal carousel of all workspaces with live window previews, top thumbnail strip, and drag-and-drop windows across workspaces. Selecting any window closes the overlay and brings it to focus on top of other windows.
    - Double-tap `SUPER` (or click the 9-dot dock button): installed `.desktop` App Grid with SVG/PNG icons and right-click pin/unpin.
+   - `SUPER + Tab` / `SUPER + Shift + Tab`: Windows-style floating visual window switcher (hold `SUPER`, tap `Tab`, release `SUPER` to raise and focus the selected window).
    - Typing anywhere in Overview or App Grid searches open windows and installed apps simultaneously (Latin & Cyrillic).
    - Shared macOS/GNOME-style bottom Dock with pinned apps, running/focus/minimized indicators, **drag-and-drop reordering** (dragging an unpinned app into the pinned zone pins it there), and right-click context menu. On the desktop it **auto-hides** (`dock_autohide: true`, `exclusive_zone = 0`), reveals smoothly when moving the pointer to the bottom edge, hides while dragging windows, and is destroyed in fullscreen so direct scanout/VRR stay unobstructed.
    - Right-click any app tile to pin/unpin or hide it into the GNOME-style **`Скрытые`** folder; `Ctrl+A` selects all search text in both Latin and Cyrillic layouts.
    - Adapts automatically to monitor integer/fractional scale (`wp_fractional_scale_v1` / optional `ui_scale` override) and renders smoothly at ultrawide resolutions like 3440×1440 via card-local clipping masks, cached backdrops/screenshot layers, reusable scratch buffers, and vsync-paced frame commits.
 2. **Windows-style Floating Window Management (default `--mode floating`)**
    - New windows open floating with edge/window snapping, border resize, and click-to-focus (`follow_mouse = 2`).
-   - On **Hyprland** (with `hyprbars.so`), pixel-aligned Cairo `− □ ×` buttons are embedded natively inside non-CSD windows (CSD apps like GTK/Firefox/Chrome/Electron are skipped).
+   - On **Hyprland** (with `hyprbars.so`), pixel-aligned Cairo `− □ ×` buttons are embedded natively inside non-CSD windows, tinted from the system theme; CSD apps like Brave/Chromium/Electron/Firefox/GTK are skipped automatically via `appID`, `suggestsNoBorder`, and `/proc/<pid>/maps`.
    - `SUPER + LMB / RMB` moves and resizes windows natively; dragging any floating window toward an edge or corner shows a live translucent Aero Snap preview across all 8 zones.
-   - `SUPER + Left / Right` (snap half), `SUPER + Up` (maximize/restore), `SUPER + Down` (restore or minimize), `ALT + Tab` (cycle and raise). Switch back to tiling with `strawhat setup --mode tiling --apply`.
+   - `SUPER + Left / Right` (snap half), `SUPER + Up` (maximize/restore), `SUPER + Down` (restore or minimize). Switch back to tiling with `strawhat setup --mode tiling --apply`.
 3. **Smooth Cursor Zoom (`SUPER + Scroll`)**
    - Uses native `cursor:zoom_factor` on Hyprland (both Lua IPC and legacy `keyword`) with `zoom_detached_camera = false` for smooth proportional panning; `SUPER + Wheel Up` zooms in, `SUPER + Wheel Down` zooms out, and `SUPER + Middle Click` resets zoom to `1.0`. Includes a proportional Wayland magnifier fallback on Sway/Niri.
 4. **Draggable Icon-only Screenshot Toolbar (`SUPER + Shift + S`)**
@@ -71,6 +64,7 @@ strawhat super                           Handle SUPER tap (1x Overview, 2x App G
 strawhat overview                        Open multi-workspace overview + search
 strawhat overview-ws <index>             Open overview focused on workspace index
 strawhat apps                            Open installed applications grid
+strawhat switcher [next|prev] [--hold]   Switch windows (Windows-style SUPER+Tab)
 strawhat search <query>                  Open search overlay with query
 strawhat close                           Close active overlay
 strawhat window <action>                 maximize|restore-or-minimize|minimize-active|minimize-id <addr>|maximize-id <addr>|close-id <addr>|snap-left|snap-right|snap-zone <zone>|snap-at-cursor|center|cycle|close
@@ -109,7 +103,8 @@ Optional `~/.config/strawhat/config.json`:
   "dock_autohide": true,
   "pinned_apps": [],
   "hidden_apps": [],
-  "ui_scale": null
+  "ui_scale": null,
+  "follow_system_theme": true
 }
 ```
 

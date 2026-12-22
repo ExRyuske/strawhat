@@ -17,6 +17,7 @@ use crate::ui::overview::{
     ease_out_cubic, DraggedWindow, HitTarget, OverlayViewMode, OverviewState, OverviewWindow, RectF,
 };
 use crate::ui::screenshot::{ScreenshotState, ScreenshotTool, ToolbarHit};
+use crate::ui::switcher::{SwitcherState, SwitcherWindow};
 use crate::ui::titlebar::{render_snap_preview, window_has_csd, TitlebarHit, TitlebarState};
 use crate::ui::wallpaper::WallpaperCache;
 use crate::wayland::capture::{
@@ -312,6 +313,7 @@ struct MagnifierState {
 enum ActiveMode {
     None,
     Overview(OverviewState),
+    Switcher(SwitcherState),
     Screenshot(ScreenshotState),
     Magnifier(MagnifierState),
 }
@@ -416,6 +418,8 @@ struct AppState {
     last_caret_toggle: Instant,
     last_super_tap: Option<Instant>,
     last_super_dedup: Option<Instant>,
+    last_switcher_commit: Option<Instant>,
+    pending_activate: Option<(WindowInfo, String)>,
     pending_actions: Vec<KeyAction>,
     quit_requested: bool,
 }
@@ -535,6 +539,8 @@ impl AppState {
             last_caret_toggle: Instant::now(),
             last_super_tap: None,
             last_super_dedup: None,
+            last_switcher_commit: None,
+            pending_activate: None,
             pending_actions: Vec::new(),
             quit_requested: false,
         }
@@ -547,6 +553,7 @@ impl AppState {
                 OverlayViewMode::Overview => "overview",
                 OverlayViewMode::AppGrid => "apps",
             },
+            ActiveMode::Switcher(_) => "switcher",
             ActiveMode::Screenshot(_) => "screenshot",
             ActiveMode::Magnifier(_) => "magnifier",
         }
@@ -887,6 +894,9 @@ impl AppState {
         else {
             return;
         };
+        if crate::ui::theme::refresh_system_theme(self.config.follow_system_theme) {
+            self.dock_needs_render = true;
+        }
         let wins = self.current_windows();
         self.dock_state
             .rebuild(&self.config.pinned_apps, &wins, &self.apps);
@@ -2349,6 +2359,7 @@ impl AppState {
         qh: &QueueHandle<Self>,
         eq: &mut EventQueue<Self>,
     ) -> Result<(), String> {
+        crate::ui::theme::refresh_system_theme(self.config.follow_system_theme);
         self.apps.refresh_if_needed();
 
         // If already in Overview/AppGrid, just switch mode seamlessly!
@@ -2492,12 +2503,134 @@ impl AppState {
         Ok(())
     }
 
+    fn open_switcher(
+        &mut self,
+        reverse: bool,
+        hold: bool,
+        qh: &QueueHandle<Self>,
+        eq: &mut EventQueue<Self>,
+    ) -> Result<(), String> {
+        crate::ui::theme::refresh_system_theme(self.config.follow_system_theme);
+        self.apps.refresh_if_needed();
+
+        if let ActiveMode::Switcher(sw) = &mut self.active_mode {
+            sw.step(reverse);
+            self.needs_redraw = true;
+            return Ok(());
+        }
+
+        let raw_windows = self.current_windows();
+        if raw_windows.is_empty() {
+            return Ok(());
+        }
+        let backdrop = self.capture_active_output(qh, eq, 220);
+        let mut thumbs = self.capture_all_toplevels(qh, eq);
+        let workspaces = self.current_workspaces(&raw_windows);
+        let active_ws_ids: Vec<String> = workspaces
+            .iter()
+            .filter(|w| w.active)
+            .map(|w| w.id.clone())
+            .collect();
+        let monitors: Vec<MonitorInfo> = self.compositor_backend.monitors();
+        let active_mon = monitors
+            .iter()
+            .find(|m| m.focused)
+            .or_else(|| monitors.first());
+        let fallback_ws_id = workspaces
+            .iter()
+            .find(|w| w.active)
+            .or_else(|| workspaces.first())
+            .map(|w| w.id.clone())
+            .unwrap_or_else(|| "1".to_string());
+
+        let mut sw_windows = Vec::with_capacity(raw_windows.len());
+        for win in raw_windows {
+            let mut thumb = win.stable_id.as_deref().and_then(|sid| thumbs.remove(sid));
+            if thumb.is_none() && !thumbs.is_empty() {
+                if let Some(ext) = self.ext_toplevels.iter().find(|e| {
+                    !e.closed
+                        && thumbs.contains_key(&e.identifier)
+                        && e.app_id.eq_ignore_ascii_case(&win.app_id)
+                        && e.title == win.title
+                }) {
+                    thumb = thumbs.remove(&ext.identifier);
+                }
+            }
+            if thumb.is_none()
+                && !win.minimized
+                && active_ws_ids.contains(&win.workspace_id)
+                && win.width > 16
+                && win.height > 16
+            {
+                if let (Some(bg), Some(mon)) = (&backdrop, active_mon) {
+                    let sx = bg.width() as f32 / mon.width.max(1) as f32;
+                    let sy = bg.height() as f32 / mon.height.max(1) as f32;
+                    let rx = ((win.x - mon.x) as f32 * sx).round() as i32;
+                    let ry = ((win.y - mon.y) as f32 * sy).round() as i32;
+                    let rw = (win.width as f32 * sx).round().max(1.0) as u32;
+                    let rh = (win.height as f32 * sy).round().max(1.0) as u32;
+                    thumb = crop_pixmap(bg, rx, ry, rw, rh);
+                }
+            }
+            let display_ws_id = if win.minimized {
+                self.wm
+                    .origin_workspace(&win.id)
+                    .map(String::from)
+                    .unwrap_or_else(|| fallback_ws_id.clone())
+            } else if !win.workspace_id.is_empty() {
+                win.workspace_id.clone()
+            } else {
+                fallback_ws_id.clone()
+            };
+            let icon_name = self
+                .apps
+                .icon_name_for_window(&win.app_id)
+                .map(String::from);
+            sw_windows.push(SwitcherWindow {
+                info: win,
+                thumbnail: thumb,
+                icon_name,
+                display_ws_id,
+            });
+        }
+
+        self.hide_titlebar();
+        self.hide_dock();
+        self.open_overlay_surface(
+            qh,
+            eq,
+            "strawhat-switcher",
+            zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+        )?;
+        self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
+        self.active_mode = ActiveMode::Switcher(SwitcherState::new(sw_windows, reverse, hold));
+        self.anim_start = None;
+        self.ws_anim_start = None;
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    fn commit_switcher(&mut self) {
+        let target = if let ActiveMode::Switcher(sw) = &self.active_mode {
+            sw.selected_window()
+                .map(|w| (w.info.clone(), w.display_ws_id.clone()))
+        } else {
+            None
+        };
+        self.last_switcher_commit = Some(Instant::now());
+        self.close_overlay();
+        if let Some((win, fallback_ws)) = target {
+            self.pending_activate = Some((win, fallback_ws));
+        }
+    }
+
     fn open_screenshot_with_tool(
         &mut self,
         initial_tool: ScreenshotTool,
         qh: &QueueHandle<Self>,
         eq: &mut EventQueue<Self>,
     ) -> Result<(), String> {
+        crate::ui::theme::refresh_system_theme(self.config.follow_system_theme);
         // Only hide an existing screenshot overlay; when launched from Overview/AppGrid/Magnifier,
         // capture the active output FIRST so the screenshot captures Overview itself!
         if matches!(self.active_mode, ActiveMode::Screenshot(_)) {
@@ -2530,6 +2663,15 @@ impl AppState {
         eq: &mut EventQueue<Self>,
     ) -> Result<&'static str, String> {
         let now = Instant::now();
+        if matches!(self.active_mode, ActiveMode::Switcher(_)) {
+            self.commit_switcher();
+            return Ok(self.mode_name());
+        }
+        if let Some(prev_sw) = self.last_switcher_commit {
+            if now.duration_since(prev_sw) < Duration::from_millis(300) {
+                return Ok(self.mode_name());
+            }
+        }
         if let Some(prev) = self.last_super_dedup {
             if now.duration_since(prev) < Duration::from_millis(80) {
                 return Ok(self.mode_name());
@@ -2557,7 +2699,7 @@ impl AppState {
                     self.close_overlay();
                 }
             }
-            ActiveMode::Screenshot(_) | ActiveMode::Magnifier(_) => {
+            ActiveMode::Screenshot(_) | ActiveMode::Magnifier(_) | ActiveMode::Switcher(_) => {
                 self.last_super_tap = None;
                 self.close_overlay();
             }
@@ -2626,6 +2768,24 @@ impl AppState {
 
         match &mut self.active_mode {
             ActiveMode::None => {}
+            ActiveMode::Switcher(sw) => match action {
+                KeyAction::Tab | KeyAction::Right | KeyAction::Down => {
+                    sw.step(false);
+                    self.needs_redraw = true;
+                }
+                KeyAction::ShiftTab | KeyAction::Left | KeyAction::Up => {
+                    sw.step(true);
+                    self.needs_redraw = true;
+                }
+                KeyAction::Enter | KeyAction::SuperReleased | KeyAction::SuperTap => {
+                    self.commit_switcher();
+                }
+                KeyAction::Escape => {
+                    self.last_switcher_commit = Some(Instant::now());
+                    self.close_overlay();
+                }
+                _ => {}
+            },
             ActiveMode::Magnifier(_) => {
                 if action == KeyAction::Escape {
                     self.zoom.reset();
@@ -2822,6 +2982,7 @@ impl AppState {
                     self.activate_selected_overview_item();
                 }
                 KeyAction::SuperTap
+                | KeyAction::SuperReleased
                 | KeyAction::Undo
                 | KeyAction::ScreenshotRegion
                 | KeyAction::ScreenshotOcr => {}
@@ -2845,7 +3006,7 @@ impl AppState {
                 let target_win = ov.windows[win_hits[sel]].clone();
                 let fallback_ws = target_win.display_ws_id.clone();
                 self.close_overlay();
-                self.activate_window_info(&target_win.info, &fallback_ws);
+                self.pending_activate = Some((target_win.info, fallback_ws));
             } else {
                 let app = app_hits[sel - win_shown].clone();
                 self.close_overlay();
@@ -2867,7 +3028,7 @@ impl AppState {
                 let target_win = ov.windows[indices[sel]].clone();
                 let fallback_ws = target_win.display_ws_id.clone();
                 self.close_overlay();
-                self.activate_window_info(&target_win.info, &fallback_ws);
+                self.pending_activate = Some((target_win.info, fallback_ws));
             }
             OverlayViewMode::AppGrid => {
                 let list = if ov.viewing_hidden_folder {
@@ -2889,11 +3050,24 @@ impl AppState {
     fn activate_window_info(&mut self, win: &WindowInfo, fallback_ws: &str) {
         if win.id.starts_with("wlr:") || win.id.starts_with("ext:") {
             let _ = self.focus_window(win);
-        } else {
+        } else if win.minimized {
             let _ =
                 self.wm
                     .restore_if_minimized(self.compositor_backend.as_ref(), win, fallback_ws);
+        } else {
+            if !win.workspace_id.is_empty() {
+                let ws_list = self.compositor_backend.workspaces();
+                if ws_list
+                    .iter()
+                    .any(|w| w.id == win.workspace_id && !w.active)
+                {
+                    let _ = self.compositor_backend.switch_workspace(&win.workspace_id);
+                }
+            }
+            let _ = self.compositor_backend.focus_window(&win.id);
         }
+        self.dock_dirty = true;
+        self.titlebar_dirty = true;
     }
 
     fn handle_pointer_click(&mut self, button: u32, pressed: bool, qh: &QueueHandle<Self>) {
@@ -2903,10 +3077,13 @@ impl AppState {
         if button == BTN_RIGHT && pressed {
             if matches!(
                 self.active_mode,
-                ActiveMode::Screenshot(_) | ActiveMode::Magnifier(_)
+                ActiveMode::Screenshot(_) | ActiveMode::Magnifier(_) | ActiveMode::Switcher(_)
             ) {
                 if matches!(self.active_mode, ActiveMode::Magnifier(_)) {
                     self.zoom.reset();
+                }
+                if matches!(self.active_mode, ActiveMode::Switcher(_)) {
+                    self.last_switcher_commit = Some(Instant::now());
                 }
                 self.close_overlay();
                 return;
@@ -2950,6 +3127,17 @@ impl AppState {
 
         match &mut self.active_mode {
             ActiveMode::None | ActiveMode::Magnifier(_) => {}
+            ActiveMode::Switcher(sw) => {
+                if pressed {
+                    if let Some(idx) = sw.hit_test(px, py) {
+                        sw.selected = idx;
+                        self.commit_switcher();
+                    } else {
+                        self.last_switcher_commit = Some(Instant::now());
+                        self.close_overlay();
+                    }
+                }
+            }
             ActiveMode::Screenshot(ss) => {
                 let (fw, fh) = (ss.frozen.width(), ss.frozen.height());
                 let (ov_w, ov_h) = self
@@ -3120,7 +3308,7 @@ impl AppState {
                         } else if let Some(win) = ov.windows.get(drag.win_idx).cloned() {
                             let fallback_ws = win.display_ws_id.clone();
                             self.close_overlay();
-                            self.activate_window_info(&win.info, &fallback_ws);
+                            self.pending_activate = Some((win.info, fallback_ws));
                         }
                     }
                     return;
@@ -3201,7 +3389,7 @@ impl AppState {
                             let win = ov.windows[widx].clone();
                             let fallback_ws = win.display_ws_id.clone();
                             self.close_overlay();
-                            self.activate_window_info(&win.info, &fallback_ws);
+                            self.pending_activate = Some((win.info, fallback_ws));
                         }
                     }
                     HitTarget::SearchAppRow(rank) => {
@@ -3352,6 +3540,9 @@ impl AppState {
                     &self.apps,
                 );
             }
+            ActiveMode::Switcher(state) => {
+                state.render(&mut pixmap, scale, &mut self.text, &mut self.icons);
+            }
             ActiveMode::Screenshot(state) => {
                 state.render(&mut pixmap, scale, &mut self.text);
             }
@@ -3494,6 +3685,12 @@ impl AppState {
             }
             IpcCommand::OpenApps => {
                 match self.open_overview_or_apps(OverlayViewMode::AppGrid, qh, eq) {
+                    Ok(()) => IpcResponse::ok_data(json!({ "mode": self.mode_name() })),
+                    Err(e) => IpcResponse::err(e),
+                }
+            }
+            IpcCommand::Switcher { reverse, hold } => {
+                match self.open_switcher(reverse, hold, qh, eq) {
                     Ok(()) => IpcResponse::ok_data(json!({ "mode": self.mode_name() })),
                     Err(e) => IpcResponse::err(e),
                 }
@@ -3660,6 +3857,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let qh = eq.handle();
 
     let mut state = AppState::new(config);
+    crate::ui::theme::refresh_system_theme(state.config.follow_system_theme);
     state.conn = Some(conn.clone());
     display.get_registry(&qh, ());
     // Two roundtrips ensure registry globals AND initial output/seat/toplevel events arrive.
@@ -3704,6 +3902,14 @@ fn event_loop(
         // Check client-side key repeat
         if let Some(act) = state.kb.poll_repeat() {
             state.handle_key_action(act, qh, eq);
+        }
+
+        // Flush and roundtrip overlay destroy BEFORE focusing/raising the chosen window so
+        // layer-unmap refocus never steals focus or resets z-order.
+        if let Some((win, fallback_ws)) = state.pending_activate.take() {
+            let _ = conn.flush();
+            let _ = eq.roundtrip(state);
+            state.activate_window_info(&win, &fallback_ws);
         }
 
         // Blink search caret gently when Overview/Search is open
@@ -4390,6 +4596,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         }
                         state.set_cursor_shape(shape);
                     }
+                    ActiveMode::Switcher(sw) => {
+                        let hov = sw.hit_test(px, py);
+                        if sw.hover_idx != hov {
+                            sw.hover_idx = hov;
+                            state.needs_redraw = true;
+                        }
+                        let shape = if hov.is_some() {
+                            wp_cursor_shape_device_v1::Shape::Pointer
+                        } else {
+                            wp_cursor_shape_device_v1::Shape::Default
+                        };
+                        state.set_cursor_shape(shape);
+                    }
                     ActiveMode::Magnifier(mag) => {
                         mag.pointer_x = px;
                         mag.pointer_y = py;
@@ -4484,6 +4703,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                 state
                     .kb
                     .on_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                if let ActiveMode::Switcher(sw) = &mut state.active_mode {
+                    if state.kb.is_super_down() {
+                        sw.saw_super_held = true;
+                    } else if sw.saw_super_held
+                        || (sw.hold_mode
+                            && !sw.got_initial_mods
+                            && sw.opened_at.elapsed() < Duration::from_millis(500))
+                    {
+                        state.pending_actions.push(KeyAction::SuperReleased);
+                    }
+                    sw.got_initial_mods = true;
+                }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.kb.on_repeat_info(rate, delay);

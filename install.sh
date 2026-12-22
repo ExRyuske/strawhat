@@ -295,8 +295,14 @@ download_release_binary() {
     (cd "$_STRAWHAT_DL_TMP" && sha256sum -c "${asset}.sha256")
   fi
 
-  tar -C "$_STRAWHAT_DL_TMP" -xzf "${_STRAWHAT_DL_TMP}/${asset}" strawhat
-  install -Dm755 "${_STRAWHAT_DL_TMP}/strawhat" "$BIN_DEST"
+  tar -C "$_STRAWHAT_DL_TMP" -xzf "${_STRAWHAT_DL_TMP}/${asset}"
+  local extracted_bin
+  extracted_bin="$(find "$_STRAWHAT_DL_TMP" -maxdepth 2 -type f -name strawhat | head -n1 || true)"
+  if [[ -z "$extracted_bin" ]]; then
+    echo "Ошибка: бинарник strawhat не найден в архиве ${asset}." >&2
+    exit 1
+  fi
+  install -Dm755 "$extracted_bin" "$BIN_DEST"
   rm -rf "$_STRAWHAT_DL_TMP"
   _STRAWHAT_DL_TMP=""
   trap - RETURN

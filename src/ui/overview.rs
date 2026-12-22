@@ -582,7 +582,7 @@ impl OverviewState {
         let w = pw as f32;
         let h = ph as f32;
         if let Some(mut bg_canvas) = Pixmap::new(pw, ph) {
-            bg_canvas.fill(Color::from_rgba8(24, 25, 31, 255));
+            bg_canvas.fill(theme::canvas_bg());
             if let Some(bg) = &self.backdrop {
                 let bg_scale = (w / bg.width() as f32).max(h / bg.height() as f32);
                 let dw = bg.width() as f32 * bg_scale;
@@ -602,14 +602,7 @@ impl OverviewState {
                     Transform::from_scale(bg_scale, bg_scale).post_translate(tx, ty),
                     None,
                 );
-                fill_rect(
-                    &mut bg_canvas,
-                    0.0,
-                    0.0,
-                    w,
-                    h,
-                    Color::from_rgba8(18, 19, 24, 195),
-                );
+                fill_rect(&mut bg_canvas, 0.0, 0.0, w, h, theme::backdrop_tint());
             }
             self.cached_bg = Some(bg_canvas);
         }
@@ -621,7 +614,7 @@ impl OverviewState {
         if let Some(bg) = &self.cached_bg {
             pixmap.data_mut().copy_from_slice(bg.data());
         } else {
-            pixmap.fill(Color::from_rgba8(24, 25, 31, 255));
+            pixmap.fill(theme::canvas_bg());
         }
     }
 
@@ -717,7 +710,7 @@ impl OverviewState {
                     (tw + 6.0 * s).min(max_text_w + 6.0 * s),
                     search_h - 16.0 * s,
                     4.0 * s,
-                    Color::from_rgba8(91, 156, 246, 125),
+                    theme::accent_alpha(125),
                 );
             }
             text.draw(
@@ -756,7 +749,7 @@ impl OverviewState {
                     clear_rect.w,
                     clear_rect.h,
                     clear_r,
-                    Color::from_rgba8(255, 255, 255, 34),
+                    theme::hover_overlay(),
                 );
             }
             draw_close_icon(
@@ -812,7 +805,7 @@ impl OverviewState {
                 total_w + 20.0 * s,
                 thumb_h + 14.0 * s,
                 12.0 * s,
-                Color::from_rgba8(14, 15, 20, 120),
+                theme::tray_bg(),
             );
 
             for ws_idx in 0..n {
@@ -844,15 +837,7 @@ impl OverviewState {
                         draw_pixmap_cover_rounded(pixmap, wall, tx, ty, thumb_w, thumb_h, 7.0 * s);
                     }
                 } else {
-                    fill_rounded_rect(
-                        pixmap,
-                        tx,
-                        ty,
-                        thumb_w,
-                        thumb_h,
-                        7.0 * s,
-                        Color::from_rgba8(28, 30, 38, 255),
-                    );
+                    fill_rounded_rect(pixmap, tx, ty, thumb_w, thumb_h, 7.0 * s, theme::card_bg());
                 }
 
                 // Mini window previews inside this minimap card
@@ -942,7 +927,7 @@ impl OverviewState {
                     if selected {
                         theme::accent()
                     } else {
-                        Color::from_rgba8(18, 20, 26, 215)
+                        theme::surface()
                     },
                 );
                 text.draw_centered(
@@ -951,7 +936,11 @@ impl OverviewState {
                     bx + bw * 0.5,
                     by + bh * 0.5 + 3.2 * s,
                     9.5 * s,
-                    Color::WHITE,
+                    if selected {
+                        theme::accent_fg()
+                    } else {
+                        theme::text()
+                    },
                     true,
                 );
 
@@ -1039,7 +1028,7 @@ impl OverviewState {
                     card.w,
                     card.h,
                     radius,
-                    Color::from_rgba8(24, 26, 34, 255),
+                    theme::card_bg(),
                 );
             }
 
@@ -1153,32 +1142,6 @@ impl OverviewState {
                                 text.draw_fallback_badge(pixmap, ix, iy, isz, &win.info.app_id);
                             }
                         }
-                    }
-
-                    // Minimized badge inside window thumbnail
-                    if win.info.minimized && !is_dragged {
-                        let ml = "Свёрнуто";
-                        let mfs = 10.0 * s * slot.scale.max(0.8);
-                        let mw = text.measure(ml, mfs, true) + 12.0 * s;
-                        let mh = 18.0 * s * slot.scale.max(0.8);
-                        fill_rounded_rect(
-                            pixmap,
-                            wrect.x + 8.0 * s,
-                            wrect.y + 8.0 * s,
-                            mw,
-                            mh,
-                            mh * 0.5,
-                            Color::from_rgba8(18, 20, 28, 220),
-                        );
-                        text.draw_centered(
-                            pixmap,
-                            ml,
-                            wrect.x + 8.0 * s + mw * 0.5,
-                            wrect.y + 8.0 * s + mh * 0.5 + mfs * 0.34,
-                            mfs,
-                            Color::from_rgba8(245, 200, 110, 255),
-                            true,
-                        );
                     }
 
                     // Caption below window thumbnail
@@ -1297,14 +1260,12 @@ impl OverviewState {
             let hovered =
                 matches!(self.hover_target, Some(HitTarget::WorkspaceThumb(i)) if i == mr.ws_idx);
             let is_drop = drag_hover_ws == Some(mr.ws_idx);
-            let border_c = if is_drop {
-                Color::from_rgba8(120, 185, 255, 255)
-            } else if selected {
+            let border_c = if is_drop || selected {
                 theme::accent()
             } else if hovered {
-                Color::from_rgba8(255, 255, 255, 160)
+                theme::text_muted()
             } else {
-                Color::from_rgba8(255, 255, 255, 42)
+                theme::border_subtle()
             };
             stroke_rounded_rect(
                 pixmap,
@@ -1328,13 +1289,13 @@ impl OverviewState {
             let card_hovered =
                 matches!(self.hover_target, Some(HitTarget::WorkspaceCard(i)) if i == wb.ws_idx);
             let border_color = if is_drop {
-                Color::from_rgba8(120, 185, 255, 255)
+                theme::accent()
             } else if wb.is_center {
-                Color::from_rgba8(91, 156, 246, 150)
+                theme::accent_alpha(155)
             } else if card_hovered {
-                Color::from_rgba8(255, 255, 255, 110)
+                theme::text_muted()
             } else {
-                Color::from_rgba8(255, 255, 255, 42)
+                theme::border_subtle()
             };
             stroke_rounded_rect(
                 pixmap,
@@ -1371,7 +1332,7 @@ impl OverviewState {
             let wb = if w_hovered || w_selected {
                 theme::accent()
             } else {
-                Color::from_rgba8(255, 255, 255, 42)
+                theme::border_subtle()
             };
             stroke_rounded_rect(
                 pixmap,
@@ -1410,7 +1371,7 @@ impl OverviewState {
                     if close_hover {
                         theme::danger()
                     } else {
-                        Color::from_rgba8(26, 28, 36, 240)
+                        theme::surface()
                     },
                 );
                 stroke_rounded_rect(
@@ -1421,9 +1382,20 @@ impl OverviewState {
                     crect.h,
                     cr,
                     1.1 * s,
-                    Color::from_rgba8(255, 255, 255, 78),
+                    theme::border(),
                 );
-                draw_close_icon(pixmap, cx, cy, 4.2 * s, 1.7 * s, Color::WHITE);
+                draw_close_icon(
+                    pixmap,
+                    cx,
+                    cy,
+                    4.2 * s,
+                    1.7 * s,
+                    if close_hover {
+                        theme::danger_fg()
+                    } else {
+                        theme::text()
+                    },
+                );
                 self.hit_regions
                     .push((crect, HitTarget::WindowClose(ov.win_idx)));
             }
@@ -1439,15 +1411,7 @@ impl OverviewState {
                     let px = drag.cur_x - pw * 0.5;
                     let py = drag.cur_y - ph * 0.5;
                     draw_shadow_rounded_rect(pixmap, px, py, pw, ph, 10.0 * s, 5);
-                    fill_rounded_rect(
-                        pixmap,
-                        px,
-                        py,
-                        pw,
-                        ph,
-                        10.0 * s,
-                        Color::from_rgba8(32, 35, 44, 245),
-                    );
+                    fill_rounded_rect(pixmap, px, py, pw, ph, 10.0 * s, theme::surface());
                     if let Some(thumb) = &win.thumbnail {
                         draw_pixmap_contain_rounded(pixmap, thumb, px, py, pw, ph, 10.0 * s);
                     }
@@ -1511,9 +1475,9 @@ impl OverviewState {
                 back_rect.h,
                 15.0 * s,
                 if back_hov {
-                    Color::from_rgba8(255, 255, 255, 42)
+                    theme::surface_hover()
                 } else {
-                    Color::from_rgba8(255, 255, 255, 22)
+                    theme::surface()
                 },
             );
             text.draw_centered(
@@ -1700,25 +1664,8 @@ impl OverviewState {
                 let fsz = icon_sz;
                 let fx = tx + (tile_w - fsz) * 0.5;
                 let fy = ty + 14.0 * s;
-                fill_rounded_rect(
-                    pixmap,
-                    fx,
-                    fy,
-                    fsz,
-                    fsz,
-                    14.0 * s,
-                    Color::from_rgba8(48, 52, 66, 225),
-                );
-                stroke_rounded_rect(
-                    pixmap,
-                    fx,
-                    fy,
-                    fsz,
-                    fsz,
-                    14.0 * s,
-                    1.1 * s,
-                    Color::from_rgba8(255, 255, 255, 48),
-                );
+                fill_rounded_rect(pixmap, fx, fy, fsz, fsz, 14.0 * s, theme::surface());
+                stroke_rounded_rect(pixmap, fx, fy, fsz, fsz, 14.0 * s, 1.1 * s, theme::border());
                 let mini_sz = (fsz - 18.0 * s) * 0.5;
                 let mini_req = (mini_sz.ceil() as u32).clamp(24, 96);
                 for (mi, (_, happ)) in hidden_entries.iter().take(4).enumerate() {
@@ -1796,15 +1743,7 @@ impl OverviewState {
                 .anchor_y
                 .clamp(8.0 * s, (ph - mh - 8.0 * s).max(8.0 * s));
             draw_shadow_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 4);
-            fill_rounded_rect(
-                pixmap,
-                mx,
-                my,
-                mw,
-                mh,
-                12.0 * s,
-                Color::from_rgba8(28, 30, 40, 248),
-            );
+            fill_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, theme::dock_bg());
             stroke_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 1.0 * s, theme::border());
             let fs = 12.5 * s;
             for (ri, (lbl, target)) in rows.into_iter().enumerate() {
@@ -1823,7 +1762,7 @@ impl OverviewState {
                         rrect.w,
                         rrect.h,
                         8.0 * s,
-                        Color::from_rgba8(255, 255, 255, 28),
+                        theme::hover_overlay(),
                     );
                 }
                 text.draw(
@@ -1928,11 +1867,11 @@ impl OverviewState {
                     rect.h,
                     12.0 * s,
                     if selected {
-                        Color::from_rgba8(44, 62, 96, 245)
+                        theme::surface_selected()
                     } else if hovered {
-                        Color::from_rgba8(46, 50, 64, 245)
+                        theme::surface_hover()
                     } else {
-                        Color::from_rgba8(34, 36, 46, 240)
+                        theme::surface()
                     },
                 );
                 if selected {
@@ -1986,15 +1925,7 @@ impl OverviewState {
                     theme::text(),
                     true,
                 );
-                let state_tag = if win.info.minimized {
-                    "Свёрнуто"
-                } else {
-                    "Открыто"
-                };
-                let sub = format!(
-                    "{}  •  Стол {}  •  {}",
-                    win.info.app_id, win.display_ws_id, state_tag
-                );
+                let sub = format!("{}  •  Стол {}", win.info.app_id, win.display_ws_id);
                 let sub_disp = text.ellipsize(&sub, col_w - 150.0 * s, 11.5 * s, false);
                 text.draw(
                     pixmap,
@@ -2046,11 +1977,11 @@ impl OverviewState {
                     rect.h,
                     12.0 * s,
                     if selected {
-                        Color::from_rgba8(44, 62, 96, 245)
+                        theme::surface_selected()
                     } else if hovered {
-                        Color::from_rgba8(46, 50, 64, 245)
+                        theme::surface_hover()
                     } else {
-                        Color::from_rgba8(34, 36, 46, 240)
+                        theme::surface()
                     },
                 );
                 if selected {
@@ -2261,9 +2192,7 @@ fn blit_scaled_center_nearest(dst: &mut Pixmap, bg: Option<&Pixmap>, src: &Pixma
     let dh = ((ph as f32 * scale).round() as usize).clamp(1, ph);
     let ox = (pw - dw) / 2;
     let oy = (ph - dh) / 2;
-    let fallback_px = Color::from_rgba8(24, 25, 31, 255)
-        .to_color_u8()
-        .premultiply();
+    let fallback_px = theme::canvas_bg().to_color_u8().premultiply();
 
     let step_x = ((pw as u64) << 16) / dw as u64;
     let step_y = ((ph as u64) << 16) / dh as u64;

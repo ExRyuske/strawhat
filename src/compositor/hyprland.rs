@@ -267,9 +267,9 @@ impl CompositorBackend for HyprlandBackend {
 
     fn restore_minimized_window(&self, id: &str, target_workspace: &str) -> Result<(), String> {
         self.move_window_to_workspace(id, target_workspace, true)?;
+        let _ = self.switch_workspace(target_workspace);
         self.hide_special_minimized();
         self.focus_window(id)?;
-        let _ = self.bring_window_to_top(id);
         Ok(())
     }
 
@@ -402,10 +402,15 @@ impl CompositorBackend for HyprlandBackend {
 
     fn focus_window(&self, id: &str) -> Result<(), String> {
         let esc = escape_lua_single(id);
-        let lua = format!("hl.dispatch(hl.dsp.focus({{ window = 'address:{esc}' }}))");
+        let lua = format!(
+            "hl.dispatch(hl.dsp.focus({{ window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'top', window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.bring_to_top())"
+        );
         let legacy = format!("dispatch focuswindow address:{id}");
         self.exec_lua_or_legacy(&lua, &legacy)?;
-        let _ = self.bring_window_to_top(id);
+        if self.lua_mode.get() == Some(false) {
+            let _ = self.hypr_cmd(&format!("dispatch alterzorder top,address:{id}"));
+            let _ = self.hypr_cmd("dispatch bringactivetotop");
+        }
         Ok(())
     }
 
@@ -486,10 +491,20 @@ impl CompositorBackend for HyprlandBackend {
         self.exec_lua_or_legacy(&lua_move, &legacy_move)
     }
 
-    fn bring_window_to_top(&self, _id: &str) -> Result<(), String> {
-        let lua = "hl.dispatch(hl.dsp.window.bring_to_top())";
-        let legacy = "dispatch bringactivetotop";
-        self.exec_lua_or_legacy(lua, legacy)
+    fn bring_window_to_top(&self, id: &str) -> Result<(), String> {
+        let esc = escape_lua_single(id);
+        let lua = format!(
+            "hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'top', window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.bring_to_top())"
+        );
+        let legacy = format!("dispatch alterzorder top,address:{id}");
+        let res = self.exec_lua_or_legacy(&lua, &legacy);
+        if res.is_err() && self.lua_mode.get() == Some(false) {
+            return self.exec_lua_or_legacy(
+                "hl.dispatch(hl.dsp.window.bring_to_top())",
+                "dispatch bringactivetotop",
+            );
+        }
+        res
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {

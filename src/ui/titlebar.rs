@@ -182,15 +182,7 @@ impl TitlebarState {
         let r = h * 0.5;
 
         // Sleek translucent pill tucked directly inside the window's top-right corner
-        fill_rounded_rect(
-            pixmap,
-            0.0,
-            0.0,
-            w,
-            h,
-            r,
-            Color::from_rgba8(22, 24, 32, 212),
-        );
+        fill_rounded_rect(pixmap, 0.0, 0.0, w, h, r, theme::dock_bg());
         stroke_rounded_rect(
             pixmap,
             0.5,
@@ -199,7 +191,7 @@ impl TitlebarState {
             (h - 1.0).max(1.0),
             r,
             1.0 * s,
-            Color::from_rgba8(255, 255, 255, 28),
+            theme::border_subtle(),
         );
         draw_grip_dots(
             pixmap,
@@ -207,7 +199,7 @@ impl TitlebarState {
             h * 0.5,
             3.4 * s,
             1.15 * s,
-            Color::from_rgba8(165, 172, 190, 175),
+            theme::text_muted(),
         );
         let drag_rect = RectF {
             x: 0.0,
@@ -243,17 +235,19 @@ impl TitlebarState {
             };
             let hovered = self.hover == Some(hit);
             let bg = match (hit, hovered) {
-                (TitlebarHit::Close, true) => Color::from_rgba8(224, 91, 91, 245),
-                (_, true) => Color::from_rgba8(255, 255, 255, 42),
-                _ => Color::from_rgba8(255, 255, 255, 0),
+                (TitlebarHit::Close, true) => theme::danger(),
+                (_, true) => theme::hover_overlay(),
+                _ => Color::TRANSPARENT,
             };
             if hovered {
                 fill_rounded_rect(pixmap, rect.x, rect.y, rect.w, rect.h, btn_r, bg);
             }
-            let fg = if hovered {
-                Color::WHITE
+            let fg = if hovered && hit == TitlebarHit::Close {
+                theme::danger_fg()
+            } else if hovered {
+                theme::text()
             } else {
-                Color::from_rgba8(210, 216, 230, 235)
+                theme::text_muted()
             };
             match hit {
                 TitlebarHit::Minimize => {
@@ -278,7 +272,7 @@ impl TitlebarState {
                             6.2 * s,
                             6.2 * s,
                             1.0 * s,
-                            Color::from_rgba8(22, 24, 32, 240),
+                            theme::surface(),
                         );
                         stroke_rounded_rect(
                             pixmap,
@@ -346,7 +340,7 @@ pub fn render_snap_preview(pixmap: &mut Pixmap, rect: RectF, scale: f32) {
         rect.w,
         rect.h,
         r,
-        Color::from_rgba8(91, 156, 246, 56),
+        theme::accent_alpha(56),
     );
     stroke_rounded_rect(
         pixmap,

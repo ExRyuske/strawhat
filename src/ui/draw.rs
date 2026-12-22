@@ -9,31 +9,87 @@ const FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
 const FONT_BOLD: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans-Bold.ttf");
 
 pub mod theme {
+    use crate::ui::theme as sys;
     use tiny_skia::Color;
 
+    fn c((r, g, b): (u8, u8, u8), a: u8) -> Color {
+        Color::from_rgba8(r, g, b, a)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_light() -> bool {
+        sys::current().is_light
+    }
+    pub fn canvas_bg() -> Color {
+        c(sys::current().bg, 255)
+    }
+    pub fn backdrop_tint() -> Color {
+        let p = sys::current();
+        c(p.bg, if p.is_light { 180 } else { 195 })
+    }
+    pub fn dock_bg() -> Color {
+        c(sys::current().surface, 232)
+    }
+    pub fn tray_bg() -> Color {
+        let p = sys::current();
+        if p.is_light {
+            c(p.bg, 150)
+        } else {
+            Color::from_rgba8(14, 15, 20, 120)
+        }
+    }
+    pub fn card_bg() -> Color {
+        c(sys::current().bg, 255)
+    }
     pub fn surface() -> Color {
-        Color::from_rgba8(37, 39, 48, 240)
+        c(sys::current().surface, 240)
     }
     pub fn surface_hover() -> Color {
-        Color::from_rgba8(49, 53, 66, 248)
+        c(sys::current().surface_hover, 248)
+    }
+    pub fn surface_selected() -> Color {
+        c(sys::current().surface_selected, 245)
+    }
+    pub fn hover_overlay() -> Color {
+        if sys::current().is_light {
+            Color::from_rgba8(0, 0, 0, 22)
+        } else {
+            Color::from_rgba8(255, 255, 255, 28)
+        }
     }
     pub fn border() -> Color {
-        Color::from_rgba8(68, 73, 92, 230)
+        c(sys::current().border, 230)
+    }
+    pub fn border_subtle() -> Color {
+        if sys::current().is_light {
+            Color::from_rgba8(0, 0, 0, 36)
+        } else {
+            Color::from_rgba8(255, 255, 255, 42)
+        }
     }
     pub fn accent() -> Color {
-        Color::from_rgba8(91, 156, 246, 255)
+        c(sys::current().accent, 255)
+    }
+    pub fn accent_fg() -> Color {
+        c(sys::current().accent_fg, 255)
+    }
+    pub fn accent_alpha(a: u8) -> Color {
+        c(sys::current().accent, a)
     }
     pub fn accent_soft() -> Color {
-        Color::from_rgba8(91, 156, 246, 46)
+        c(sys::current().accent, 46)
     }
     pub fn text() -> Color {
-        Color::from_rgba8(241, 243, 248, 255)
+        c(sys::current().text, 255)
     }
     pub fn text_muted() -> Color {
-        Color::from_rgba8(158, 165, 184, 255)
+        c(sys::current().text_muted, 255)
     }
     pub fn danger() -> Color {
-        Color::from_rgba8(224, 91, 91, 240)
+        c(sys::current().danger, 240)
+    }
+    pub fn danger_fg() -> Color {
+        c(sys::current().danger_fg, 255)
     }
 }
 

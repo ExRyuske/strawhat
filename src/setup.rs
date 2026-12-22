@@ -79,54 +79,59 @@ pub fn resolved_bin_path() -> String {
 
 pub fn render_hyprland_lua(bin: &str, floating_mode: bool) -> String {
     let bin_esc = bin.replace('\\', "\\\\").replace('"', "\\\"");
+    let pal = crate::ui::theme::detect_palette(true);
+    let hb_bar = crate::ui::theme::rgb_hex(pal.surface);
+    let hb_text = crate::ui::theme::rgb_hex(pal.text);
+    let hb_btn = crate::ui::theme::rgb_hex(pal.surface_hover);
+    let hb_danger = crate::ui::theme::rgb_hex(pal.danger);
+    let hb_danger_fg = crate::ui::theme::rgb_hex(pal.danger_fg);
     let window_mgmt = if floating_mode {
-        r#"
+        format!(
+            r#"
 -- 5. Windows-style non-tiling floating window management
 hl.unbind("SUPER + Left")
 hl.unbind("SUPER + Right")
 hl.unbind("SUPER + Up")
 hl.unbind("SUPER + Down")
-hl.unbind("ALT + Tab")
 
-hl.config({
-    general = {
+hl.config({{
+    general = {{
         resize_on_border = true,
         extend_border_grab_area = 12,
-        snap = {
+        snap = {{
             enabled = true,
             window_gap = 10,
             monitor_gap = 10,
             border_overlap = false,
             respect_gaps = true,
-        },
-    },
-    input = {
+        }},
+    }},
+    input = {{
         follow_mouse = 2,
         float_switch_override_focus = 0,
-    },
-    misc = {
+    }},
+    misc = {{
         new_float_force_onscreen = true,
-    },
-    layers = {
+    }},
+    layers = {{
         allow_new_top_layers_over_existing_fullscreen = true,
-    },
-})
+    }},
+}})
 
-hl.window_rule({
+hl.window_rule({{
     name = "strawhat-float-default",
-    match = { class = ".*" },
+    match = {{ class = ".*" }},
     float = true,
-})
+}})
 
--- Windows Aero Snap, Maximize / Restore / Minimize & Alt+Tab raise
+-- Windows Aero Snap, Maximize / Restore / Minimize
 hl.bind("SUPER + Left",  hl.dsp.exec_cmd(strawhat_bin .. " window snap-left"))
 hl.bind("SUPER + Right", hl.dsp.exec_cmd(strawhat_bin .. " window snap-right"))
 hl.bind("SUPER + Up",    hl.dsp.exec_cmd(strawhat_bin .. " window maximize"))
 hl.bind("SUPER + Down",  hl.dsp.exec_cmd(strawhat_bin .. " window restore-or-minimize"))
-hl.bind("ALT + Tab",     hl.dsp.exec_cmd(strawhat_bin .. " window cycle"))
 
 -- Snap floating window to screen edge/corner when finishing SUPER + LMB drag
-hl.bind("SUPER + mouse:272", hl.dsp.exec_cmd(strawhat_bin .. " window snap-at-cursor"), { release = true, non_consuming = true })
+hl.bind("SUPER + mouse:272", hl.dsp.exec_cmd(strawhat_bin .. " window snap-at-cursor"), {{ release = true, non_consuming = true }})
 
 -- Native minimize button hook (GTK/Firefox/Brave/Qt CSD)
 hl.on("window.minimize", function(win)
@@ -143,13 +148,13 @@ if f_hb then
     pcall(hl.plugin.load, hyprbars_so)
 end
 if hl.plugin and hl.plugin.hyprbars then
-    hl.config({
-        plugin = {
-            hyprbars = {
+    hl.config({{
+        plugin = {{
+            hyprbars = {{
                 enabled = true,
                 bar_height = 28,
-                bar_color = "rgb(20222b)",
-                col = { text = "rgb(e6eaf4)" },
+                bar_color = "rgb({hb_bar})",
+                col = {{ text = "rgb({hb_text})" }},
                 bar_text_size = 11,
                 bar_text_font = "DejaVu Sans",
                 bar_text_align = "left",
@@ -159,38 +164,38 @@ if hl.plugin and hl.plugin.hyprbars then
                 bar_padding = 10,
                 bar_button_padding = 6,
                 on_double_click = strawhat_bin .. " window maximize-id %WIN%",
-            },
-        },
-    })
-    hl.plugin.hyprbars.add_button({
-        bg_color = "rgb(e05b5b)",
-        fg_color = "rgb(ffffff)",
+            }},
+        }},
+    }})
+    hl.plugin.hyprbars.add_button({{
+        bg_color = "rgb({hb_danger})",
+        fg_color = "rgb({hb_danger_fg})",
         size = 18,
         icon = "×",
         action = strawhat_bin .. " window close-id %WIN%",
-    })
-    hl.plugin.hyprbars.add_button({
-        bg_color = "rgb(3c4152)",
-        fg_color = "rgb(e6eaf4)",
+    }})
+    hl.plugin.hyprbars.add_button({{
+        bg_color = "rgb({hb_btn})",
+        fg_color = "rgb({hb_text})",
         size = 18,
         icon = "□",
         action = strawhat_bin .. " window maximize-id %WIN%",
-    })
-    hl.plugin.hyprbars.add_button({
-        bg_color = "rgb(3c4152)",
-        fg_color = "rgb(e6eaf4)",
+    }})
+    hl.plugin.hyprbars.add_button({{
+        bg_color = "rgb({hb_btn})",
+        fg_color = "rgb({hb_text})",
         size = 18,
         icon = "−",
         action = strawhat_bin .. " window minimize-id %WIN%",
-    })
-    hl.window_rule({
+    }})
+    hl.window_rule({{
         name = "strawhat-hyprbars-skip-csd",
-        match = { class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen.*|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|cursor.*|windsurf.*|zed.*|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|thunar|gedit|gnome-.*|gtk.*|pavucontrol|blueman-manager|bottles|flatseal|loupe|evince|papers)$" },
+        match = {{ class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen.*|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|cursor.*|windsurf.*|zed.*|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|thunar|gedit|gnome-.*|gtk.*|pavucontrol|blueman-manager|bottles|flatseal|loupe|evince|papers)$" }},
         ["hyprbars:no_bar"] = true,
-    })
+    }})
 end
 "#
-        .to_string()
+        )
     } else {
         String::new()
     };
@@ -206,9 +211,14 @@ hl.unbind("SUPER + mouse:273")
 hl.unbind("SUPER + mouse_down")
 hl.unbind("SUPER + mouse_up")
 hl.unbind("SUPER + SHIFT + S")
+hl.unbind("SUPER + Tab")
+hl.unbind("SUPER + SHIFT + Tab")
 
 -- 1. SUPER tap -> Overview (workspaces + windows + search); double-tap SUPER -> App Grid
 hl.bind("SUPER + Super_L", hl.dsp.exec_cmd(strawhat_bin .. " super"), {{ release = true }})
+-- Windows-style visual switcher via SUPER + Tab / SUPER + Shift + Tab
+hl.bind("SUPER + Tab",         hl.dsp.exec_cmd(strawhat_bin .. " switcher next --hold"))
+hl.bind("SUPER + SHIFT + Tab", hl.dsp.exec_cmd(strawhat_bin .. " switcher prev --hold"))
 
 -- 2. KDE-style SUPER + LMB move, SUPER + RMB resize (native compositor path)
 hl.bind("SUPER + mouse:272", hl.dsp.window.drag())
@@ -253,7 +263,6 @@ unbind = SUPER, Left
 unbind = SUPER, Right
 unbind = SUPER, Up
 unbind = SUPER, Down
-unbind = ALT, Tab
 
 general {
     resize_on_border = true
@@ -280,7 +289,6 @@ bind = SUPER, Left,  exec, $strawhat window snap-left
 bind = SUPER, Right, exec, $strawhat window snap-right
 bind = SUPER, Up,    exec, $strawhat window maximize
 bind = SUPER, Down,  exec, $strawhat window restore-or-minimize
-bind = ALT, Tab,     exec, $strawhat window cycle
 "#
         .to_string()
     } else {
@@ -297,9 +305,14 @@ unbind = SUPER, mouse:273
 unbind = SUPER, mouse_down
 unbind = SUPER, mouse_up
 unbind = SUPER SHIFT, S
+unbind = SUPER, Tab
+unbind = SUPER SHIFT, Tab
 
 # 1. SUPER tap -> Overview; double-tap -> App Grid
 bindr = SUPER, Super_L, exec, $strawhat super
+# Windows-style visual switcher via SUPER + Tab / SUPER + Shift + Tab
+bind = SUPER, Tab, exec, $strawhat switcher next --hold
+bind = SUPER SHIFT, Tab, exec, $strawhat switcher prev --hold
 
 # 2. KDE-style move/resize (native compositor path)
 bindm = SUPER, mouse:272, movewindow
@@ -344,7 +357,6 @@ bindsym Mod4+Left  exec {bin} window snap-left
 bindsym Mod4+Right exec {bin} window snap-right
 bindsym Mod4+Up    exec {bin} window maximize
 bindsym Mod4+Down  exec {bin} window restore-or-minimize
-bindsym Mod1+Tab   exec {bin} window cycle
 "#
         )
     } else {
@@ -356,6 +368,8 @@ bindsym Mod1+Tab   exec {bin} window cycle
 
 # 1. SUPER tap -> Overview; double-tap -> App Grid
 bindsym --release Mod4+Super_L exec {bin} super
+bindsym Mod4+Tab       exec {bin} switcher next --hold
+bindsym Mod4+Shift+Tab exec {bin} switcher prev --hold
 
 # 2. KDE-style move/resize (native Sway)
 floating_modifier Mod4 normal
@@ -384,6 +398,8 @@ spawn-at-startup "{bin}" "daemon"
 binds {{
     Mod+Shift+S {{ spawn "{bin}" "screenshot"; }}
     Mod+Space   {{ spawn "{bin}" "super"; }}
+    Mod+Tab     {{ spawn "{bin}" "switcher" "next" "--hold"; }}
+    Mod+Shift+Tab {{ spawn "{bin}" "switcher" "prev" "--hold"; }}
     Mod+WheelScrollUp   cooldown-ms=0 {{ spawn "{bin}" "zoom" "in"; }}
     Mod+WheelScrollDown cooldown-ms=0 {{ spawn "{bin}" "zoom" "out"; }}
     Mod+MouseMiddle     {{ spawn "{bin}" "zoom" "reset"; }}
@@ -682,22 +698,33 @@ mod tests {
         assert!(lua.contains("zoom_detached_camera = false"));
         assert!(lua.contains("SUPER + mouse_up\",   hl.dsp.exec_cmd(strawhat_bin .. \" zoom in\")"));
         assert!(lua.contains("brave.*"));
+        assert!(lua.contains("SUPER + Tab"));
+        assert!(lua.contains("switcher next --hold"));
+        assert!(lua.contains("SUPER + SHIFT + Tab"));
+        assert!(lua.contains("switcher prev --hold"));
+        assert!(!lua.contains("ALT + Tab"));
 
         let lua_tile = render_hyprland_lua("strawhat", false);
         assert!(!lua_tile.contains("strawhat-float-default"));
         assert!(!lua_tile.contains("hyprbars"));
+        assert!(lua_tile.contains("SUPER + Tab"));
 
         let conf = render_hyprland_conf("strawhat", true);
         assert!(conf.contains("bindr = SUPER, Super_L"));
         assert!(conf.contains("bindm = SUPER, mouse:272, movewindow"));
         assert!(conf.contains("windowrulev2 = float, class:.*"));
+        assert!(conf.contains("switcher next --hold"));
+        assert!(!conf.contains("ALT, Tab"));
 
         let sway = render_sway_conf("strawhat", true);
         assert!(sway.contains("floating_modifier Mod4 normal"));
         assert!(sway.contains("floating enable"));
         assert!(sway.contains("default_border normal 2"));
+        assert!(sway.contains("Mod4+Tab"));
+        assert!(!sway.contains("Mod1+Tab"));
 
         let niri = render_niri_kdl("strawhat");
         assert!(niri.contains("spawn-at-startup"));
+        assert!(niri.contains("Mod+Tab"));
     }
 }

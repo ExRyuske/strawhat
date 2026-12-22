@@ -40,6 +40,23 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             send_and_print(&IpcCommand::OverviewWorkspace { index })
         }
         "apps" => send_and_print(&IpcCommand::OpenApps),
+        "switcher" => {
+            let mut reverse = false;
+            let mut hold = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "next" => reverse = false,
+                    "prev" | "previous" | "back" => reverse = true,
+                    "--hold" => hold = true,
+                    other => {
+                        return Err(format!(
+                            "usage: strawhat switcher [next|prev] [--hold] (got '{other}')"
+                        ));
+                    }
+                }
+            }
+            send_and_print(&IpcCommand::Switcher { reverse, hold })
+        }
         "close" => send_and_print(&IpcCommand::Close),
         "search" => {
             let query = args[1..].join(" ");
@@ -221,6 +238,7 @@ USAGE:
     strawhat overview                        Open multi-workspace overview + search
     strawhat overview-ws <index>             Open overview focused on workspace index
     strawhat apps                            Open installed applications grid
+    strawhat switcher [next|prev] [--hold]   Switch windows (Windows-style SUPER+Tab)
     strawhat search <query>                  Open search overlay with query
     strawhat close                           Close active overlay
     strawhat window <action>                 Window control: maximize|restore-or-minimize|minimize-active|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close

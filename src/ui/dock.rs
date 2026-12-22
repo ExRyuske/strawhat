@@ -411,7 +411,7 @@ impl DockState {
             pill_w,
             pill_h,
             radius,
-            Color::from_rgba8(24, 26, 35, 224),
+            theme::dock_bg(),
         );
         stroke_rounded_rect(
             pixmap,
@@ -421,7 +421,7 @@ impl DockState {
             pill_h,
             radius,
             1.0 * s,
-            Color::from_rgba8(255, 255, 255, 38),
+            theme::border_subtle(),
         );
 
         let slot_w = 48.0 * s;
@@ -456,7 +456,7 @@ impl DockState {
                     pill_y + 13.0 * s,
                     1.0 * s,
                     pill_h - 26.0 * s,
-                    Color::from_rgba8(255, 255, 255, 38),
+                    theme::border_subtle(),
                 );
                 cx += 8.0 * s;
             }
@@ -483,7 +483,7 @@ impl DockState {
                     slot_rect.w - 4.0 * s,
                     slot_rect.h - 4.0 * s,
                     12.0 * s,
-                    Color::from_rgba8(91, 156, 246, 36),
+                    theme::accent_alpha(36),
                 );
                 stroke_rounded_rect(
                     pixmap,
@@ -493,7 +493,7 @@ impl DockState {
                     slot_rect.h - 4.0 * s,
                     12.0 * s,
                     1.2 * s,
-                    Color::from_rgba8(91, 156, 246, 130),
+                    theme::accent_alpha(140),
                 );
             } else {
                 if hovered {
@@ -504,7 +504,7 @@ impl DockState {
                         slot_rect.w,
                         slot_rect.h,
                         12.0 * s,
-                        Color::from_rgba8(255, 255, 255, 28),
+                        theme::hover_overlay(),
                     );
                 }
 
@@ -555,7 +555,7 @@ impl DockState {
                                 start + d as f32 * spacing,
                                 dy,
                                 1.9 * s,
-                                Color::from_rgba8(230, 236, 250, 225),
+                                theme::text_muted(),
                             );
                         }
                     }
@@ -583,7 +583,7 @@ impl DockState {
                 float_w,
                 float_w,
                 12.0 * s,
-                Color::from_rgba8(32, 36, 48, 220),
+                theme::surface_hover(),
             );
             let ix = float_cx - icon_sz * 0.5;
             let iy = pill_y;
@@ -606,7 +606,7 @@ impl DockState {
                 pill_y + 13.0 * s,
                 1.0 * s,
                 pill_h - 26.0 * s,
-                Color::from_rgba8(255, 255, 255, 38),
+                theme::border_subtle(),
             );
             cx += 8.0 * s;
         }
@@ -629,9 +629,9 @@ impl DockState {
                 l_rect.h,
                 12.0 * s,
                 if apps_grid_active {
-                    Color::from_rgba8(68, 122, 210, 235)
+                    theme::accent()
                 } else {
-                    Color::from_rgba8(255, 255, 255, 28)
+                    theme::hover_overlay()
                 },
             );
         }
@@ -642,10 +642,10 @@ impl DockState {
             pill_y + pill_h * 0.5 + lift,
             7.2 * s,
             2.25 * s,
-            if apps_grid_active || l_hovered {
-                Color::WHITE
+            if apps_grid_active {
+                theme::accent_fg()
             } else {
-                Color::from_rgba8(224, 230, 244, 238)
+                theme::text()
             },
         );
         if l_hovered {
@@ -700,15 +700,7 @@ impl DockState {
                 }
 
                 draw_shadow_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 4);
-                fill_rounded_rect(
-                    pixmap,
-                    mx,
-                    my,
-                    mw,
-                    mh,
-                    12.0 * s,
-                    Color::from_rgba8(28, 30, 40, 248),
-                );
+                fill_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, theme::dock_bg());
                 stroke_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 1.0 * s, theme::border());
 
                 let fs = 12.5 * s;
@@ -732,14 +724,14 @@ impl DockState {
                             if is_danger {
                                 theme::danger()
                             } else {
-                                Color::from_rgba8(255, 255, 255, 26)
+                                theme::hover_overlay()
                             },
                         );
                     }
                     let fg = if rhov && is_danger {
-                        Color::WHITE
+                        theme::danger_fg()
                     } else if is_danger {
-                        Color::from_rgba8(242, 118, 118, 255)
+                        theme::danger()
                     } else {
                         theme::text()
                     };
@@ -766,15 +758,7 @@ impl DockState {
             let tri_x = anchor_x.clamp(tx + 10.0 * s, tx + tw - 10.0 * s);
 
             draw_shadow_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 2);
-            fill_rounded_rect(
-                pixmap,
-                tx,
-                ty,
-                tw,
-                th,
-                8.0 * s,
-                Color::from_rgba8(20, 22, 30, 244),
-            );
+            fill_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, theme::surface());
             stroke_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 1.0 * s, theme::border());
 
             let mut tri = PathBuilder::new();
@@ -784,7 +768,7 @@ impl DockState {
             tri.close();
             if let Some(p) = tri.finish() {
                 let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(20, 22, 30, 244));
+                paint.set_color(theme::surface());
                 paint.anti_alias = true;
                 pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
             }
