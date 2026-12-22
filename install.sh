@@ -572,8 +572,8 @@ static bool isStrawhatCsdWindow(PHLWINDOW window) {
         "telegram", "obsidian", "spotify", "slack", "element", "signal",
         "steam", "lutris", "heroic",
         "org.gnome.", "gnome-", "org.cachyos.",
-        "nautilus", "thunar", "gedit", "pavucontrol", "blueman",
-        "gtk", "bottles", "flatseal", "loupe", "evince", "papers",
+        "nautilus", "gedit",
+        "bottles", "flatseal", "loupe", "evince", "papers",
     };
     for (const char* tok : kCsdTokens) {
         if (app.find(tok) != std::string::npos)
@@ -584,12 +584,11 @@ static bool isStrawhatCsdWindow(PHLWINDOW window) {
     if (pid > 0) {
         std::ifstream f("/proc/" + std::to_string(pid) + "/maps");
         if (f.is_open()) {
-            bool hasQt  = false;
-            bool hasGtk = false;
             std::string line;
             while (std::getline(f, line)) {
                 std::transform(line.begin(), line.end(), line.begin(), [](unsigned char c) { return (char)std::tolower(c); });
                 if (line.find("libadwaita") != std::string::npos ||
+                    line.find("libhandy") != std::string::npos ||
                     line.find("libxul") != std::string::npos ||
                     line.find("chromium") != std::string::npos ||
                     line.find("electron") != std::string::npos ||
@@ -601,13 +600,7 @@ static bool isStrawhatCsdWindow(PHLWINDOW window) {
                     line.find("/msedge") != std::string::npos) {
                     return true;
                 }
-                if (line.find("libqt5core") != std::string::npos || line.find("libqt6core") != std::string::npos)
-                    hasQt = true;
-                if (line.find("libgtk-3") != std::string::npos || line.find("libgtk-4") != std::string::npos)
-                    hasGtk = true;
             }
-            if (hasGtk && !hasQt)
-                return true;
         }
     }
     return false;

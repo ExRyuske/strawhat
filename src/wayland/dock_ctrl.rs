@@ -520,6 +520,10 @@ impl AppState {
                 self.dock_state.close_context_menu();
                 self.pending_open_apps = true;
             }
+            DockHit::Settings => {
+                self.dock_state.close_context_menu();
+                self.pending_open_settings = true;
+            }
             DockHit::MenuPin(idx) => {
                 if let Some(item) = self.dock_state.items.get(idx).cloned() {
                     let pin_key = item.desktop_id.unwrap_or(item.key);

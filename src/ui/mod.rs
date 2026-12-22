@@ -2,6 +2,7 @@ pub mod dock;
 pub mod draw;
 pub mod overview;
 pub mod screenshot;
+pub mod settings;
 pub mod switcher;
 pub mod theme;
 pub mod titlebar;

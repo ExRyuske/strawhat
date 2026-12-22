@@ -377,6 +377,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 | HitTarget::HiddenFolder
                                 | HitTarget::HiddenBack
                                 | HitTarget::AppMenuPin(_)
+                                | HitTarget::AppMenuNewWindow(_)
                                 | HitTarget::AppMenuToggleHide(_)
                                 | HitTarget::Dock(_)
                                 | HitTarget::WorkspaceThumb(_)
@@ -455,6 +456,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         };
                         state.set_cursor_shape(shape);
                     }
+                    ActiveMode::Settings(st) => {
+                        let hov = st.hit_test(px, py);
+                        if st.hover != hov {
+                            st.hover = hov.clone();
+                            state.needs_redraw = true;
+                        }
+                        let shape = if hov.is_some() {
+                            wp_cursor_shape_device_v1::Shape::Pointer
+                        } else {
+                            wp_cursor_shape_device_v1::Shape::Default
+                        };
+                        state.set_cursor_shape(shape);
+                    }
                     ActiveMode::Magnifier(mag) => {
                         mag.pointer_x = px;
                         mag.pointer_y = py;
@@ -486,7 +500,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 value,
                 ..
             } => {
-                if let ActiveMode::Overview(ov) = &mut state.active_mode {
+                if let ActiveMode::Settings(st) = &mut state.active_mode {
+                    if axis == wl_pointer::Axis::VerticalScroll {
+                        let ov_scale = state.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
+                        st.scroll_by((value as f32) * 2.5 * ov_scale);
+                        state.needs_redraw = true;
+                    }
+                } else if let ActiveMode::Overview(ov) = &mut state.active_mode {
                     if ov.mode == OverlayViewMode::AppGrid
                         && ov.search_query.is_empty()
                         && axis == wl_pointer::Axis::VerticalScroll
@@ -550,9 +570,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                     .kb
                     .on_modifiers(mods_depressed, mods_latched, mods_locked, group);
                 if let ActiveMode::Switcher(sw) = &mut state.active_mode {
-                    if state.kb.is_super_down() {
-                        sw.saw_super_held = true;
-                    } else if sw.saw_super_held
+                    if state.kb.is_hold_mod_down(sw.hold_mod) {
+                        sw.saw_hold_held = true;
+                    } else if sw.saw_hold_held
                         || (sw.hold_mode
                             && !sw.got_initial_mods
                             && sw.opened_at.elapsed() < Duration::from_millis(500))
@@ -571,6 +591,27 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                 ..
             } => {
                 let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                let recording_id = match &state.active_mode {
+                    ActiveMode::Settings(st) => st.recording_id.clone(),
+                    _ => None,
+                };
+                if let Some(id) = recording_id {
+                    if let Some(res) = state.kb.record_shortcut(key, pressed) {
+                        match res {
+                            Ok(binding) => {
+                                state.apply_recorded_shortcut(&id, binding);
+                            }
+                            Err(()) => {
+                                if let ActiveMode::Settings(st) = &mut state.active_mode {
+                                    st.cancel_recording();
+                                    st.set_status("Отменено", false);
+                                    state.needs_redraw = true;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if let Some(action) = state.kb.on_key(key, pressed) {
                     state.pending_actions.push(action);
                 }
@@ -793,8 +834,12 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
                 entry.app_id = app_id;
             }
             ext_foreign_toplevel_handle_v1::Event::Closed => {
+                let closed_id = entry.identifier.clone();
                 entry.closed = true;
                 entry.handle.destroy();
+                if !closed_id.is_empty() {
+                    state.on_window_closed_external(&closed_id);
+                }
             }
             _ => {}
         }

@@ -45,6 +45,7 @@ pub enum IpcCommand {
     OpenOverview,
     OverviewWorkspace { index: usize },
     OpenApps,
+    OpenSettings,
     Switcher { reverse: bool, hold: bool },
     SwitcherClick,
     Close,

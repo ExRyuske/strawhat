@@ -1,4 +1,4 @@
-use crate::config::home_dir;
+use crate::config::{home_dir, Config, ShortcutsConfig};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -77,7 +77,7 @@ pub fn resolved_bin_path() -> String {
     "strawhat".to_string()
 }
 
-pub fn render_hyprland_lua(bin: &str, floating_mode: bool) -> String {
+pub fn render_hyprland_lua(bin: &str, floating_mode: bool, shortcuts: &ShortcutsConfig) -> String {
     let bin_esc = bin.replace('\\', "\\\\").replace('"', "\\\"");
     let pal = crate::ui::theme::detect_palette(true);
     let hb_bar = crate::ui::theme::rgb_hex(pal.surface);
@@ -85,6 +85,24 @@ pub fn render_hyprland_lua(bin: &str, floating_mode: bool) -> String {
     let hb_btn = crate::ui::theme::rgb_hex(pal.surface_hover);
     let hb_danger = crate::ui::theme::rgb_hex(pal.danger);
     let hb_danger_fg = crate::ui::theme::rgb_hex(pal.danger_fg);
+
+    let sc_overview = ShortcutsConfig::format_hypr_lua(&shortcuts.overview);
+    let (_, ov_key) = ShortcutsConfig::split_mods_key(&shortcuts.overview);
+    let ov_opts = if ov_key == "Super_L" || ov_key == "Super_R" {
+        ", { release = true }"
+    } else {
+        ""
+    };
+    let sc_sw_next = ShortcutsConfig::format_hypr_lua(&shortcuts.switcher_next);
+    let sc_sw_prev = ShortcutsConfig::format_hypr_lua(&shortcuts.switcher_prev);
+    let sc_ss = ShortcutsConfig::format_hypr_lua(&shortcuts.screenshot_region);
+    let sc_ocr = ShortcutsConfig::format_hypr_lua(&shortcuts.screenshot_ocr);
+    let sc_close = ShortcutsConfig::format_hypr_lua(&shortcuts.close_window);
+    let sc_left = ShortcutsConfig::format_hypr_lua(&shortcuts.snap_left);
+    let sc_right = ShortcutsConfig::format_hypr_lua(&shortcuts.snap_right);
+    let sc_max = ShortcutsConfig::format_hypr_lua(&shortcuts.maximize);
+    let sc_min = ShortcutsConfig::format_hypr_lua(&shortcuts.minimize_or_restore);
+
     let window_mgmt = if floating_mode {
         format!(
             r#"
@@ -93,6 +111,10 @@ hl.unbind("SUPER + Left")
 hl.unbind("SUPER + Right")
 hl.unbind("SUPER + Up")
 hl.unbind("SUPER + Down")
+hl.unbind("{sc_left}")
+hl.unbind("{sc_right}")
+hl.unbind("{sc_max}")
+hl.unbind("{sc_min}")
 
 hl.config({{
     general = {{
@@ -125,10 +147,10 @@ hl.window_rule({{
 }})
 
 -- Windows Aero Snap, Maximize / Restore / Minimize
-hl.bind("SUPER + Left",  hl.dsp.exec_cmd(strawhat_bin .. " window snap-left"))
-hl.bind("SUPER + Right", hl.dsp.exec_cmd(strawhat_bin .. " window snap-right"))
-hl.bind("SUPER + Up",    hl.dsp.exec_cmd(strawhat_bin .. " window maximize"))
-hl.bind("SUPER + Down",  hl.dsp.exec_cmd(strawhat_bin .. " window restore-or-minimize"))
+hl.bind("{sc_left}",  hl.dsp.exec_cmd(strawhat_bin .. " window snap-left"))
+hl.bind("{sc_right}", hl.dsp.exec_cmd(strawhat_bin .. " window snap-right"))
+hl.bind("{sc_max}",   hl.dsp.exec_cmd(strawhat_bin .. " window maximize"))
+hl.bind("{sc_min}",   hl.dsp.exec_cmd(strawhat_bin .. " window restore-or-minimize"))
 
 -- Snap floating window to screen edge/corner when finishing SUPER + LMB drag
 hl.bind("SUPER + mouse:272", hl.dsp.exec_cmd(strawhat_bin .. " window snap-at-cursor"), {{ release = true, non_consuming = true }})
@@ -190,7 +212,7 @@ if hl.plugin and hl.plugin.hyprbars then
     }})
     hl.window_rule({{
         name = "strawhat-hyprbars-skip-csd",
-        match = {{ class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen.*|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|cursor.*|windsurf.*|zed.*|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|thunar|gedit|gnome-.*|gtk.*|pavucontrol|blueman-manager|bottles|flatseal|loupe|evince|papers)$" }},
+        match = {{ class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen.*|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|cursor.*|windsurf.*|zed.*|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|gedit|gnome-.*|bottles|flatseal|loupe|evince|papers)$" }},
         ["hyprbars:no_bar"] = true,
     }})
 end
@@ -211,14 +233,26 @@ hl.unbind("SUPER + mouse:273")
 hl.unbind("SUPER + mouse_down")
 hl.unbind("SUPER + mouse_up")
 hl.unbind("SUPER + SHIFT + S")
+hl.unbind("SUPER + SHIFT + T")
 hl.unbind("SUPER + Tab")
 hl.unbind("SUPER + SHIFT + Tab")
+hl.unbind("ALT + Tab")
+hl.unbind("ALT + SHIFT + Tab")
+hl.unbind("SUPER + Q")
+hl.unbind("{sc_overview}")
+hl.unbind("{sc_sw_next}")
+hl.unbind("{sc_sw_prev}")
+hl.unbind("{sc_ss}")
+hl.unbind("{sc_ocr}")
+hl.unbind("{sc_close}")
 
--- 1. SUPER tap -> Overview (workspaces + windows + search); double-tap SUPER -> App Grid
-hl.bind("SUPER + Super_L", hl.dsp.exec_cmd(strawhat_bin .. " super"), {{ release = true }})
--- Windows-style visual switcher via SUPER + Tab / SUPER + Shift + Tab
-hl.bind("SUPER + Tab",         hl.dsp.exec_cmd(strawhat_bin .. " switcher next --hold"))
-hl.bind("SUPER + SHIFT + Tab", hl.dsp.exec_cmd(strawhat_bin .. " switcher prev --hold"))
+-- 1. Overview (workspaces + windows + search); double-tap SUPER -> App Grid
+hl.bind("{sc_overview}", hl.dsp.exec_cmd(strawhat_bin .. " super"){ov_opts})
+-- Windows-style visual switcher (Alt+Tab / Alt+Shift+Tab by default, configurable in Settings)
+hl.bind("{sc_sw_next}", hl.dsp.exec_cmd(strawhat_bin .. " switcher next --hold"))
+hl.bind("{sc_sw_prev}", hl.dsp.exec_cmd(strawhat_bin .. " switcher prev --hold"))
+-- Close selected window (in Switcher/Overview) or active window
+hl.bind("{sc_close}", hl.dsp.exec_cmd(strawhat_bin .. " window close"))
 
 -- 2. KDE-style SUPER + LMB move, SUPER + RMB resize (native compositor path)
 hl.bind("SUPER + mouse:272", hl.dsp.window.drag())
@@ -236,9 +270,8 @@ hl.bind("SUPER + mouse_down", hl.dsp.exec_cmd(strawhat_bin .. " zoom out"))
 hl.bind("SUPER + mouse:274",  hl.dsp.exec_cmd(strawhat_bin .. " zoom reset"))
 
 -- 4. Windows-style region screenshot (with drawing & OCR) -> clipboard + Pictures/Screenshots
-hl.unbind("SUPER + SHIFT + T")
-hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd(strawhat_bin .. " screenshot"))
-hl.bind("SUPER + SHIFT + T", hl.dsp.exec_cmd(strawhat_bin .. " screenshot ocr"))
+hl.bind("{sc_ss}",  hl.dsp.exec_cmd(strawhat_bin .. " screenshot"))
+hl.bind("{sc_ocr}", hl.dsp.exec_cmd(strawhat_bin .. " screenshot ocr"))
 {window_mgmt}
 -- Keep strawhat overlay animations instant and crisp
 hl.layer_rule({{
@@ -255,43 +288,60 @@ end)
     )
 }
 
-pub fn render_hyprland_conf(bin: &str, floating_mode: bool) -> String {
+pub fn render_hyprland_conf(bin: &str, floating_mode: bool, shortcuts: &ShortcutsConfig) -> String {
+    let (ov_m, ov_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.overview);
+    let ov_bind = if ov_k == "Super_L" || ov_k == "Super_R" {
+        "bindr"
+    } else {
+        "bind"
+    };
+    let (sn_m, sn_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.switcher_next);
+    let (sp_m, sp_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.switcher_prev);
+    let (ss_m, ss_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.screenshot_region);
+    let (oc_m, oc_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.screenshot_ocr);
+    let (cl_m, cl_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.close_window);
+    let (sl_m, sl_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.snap_left);
+    let (sr_m, sr_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.snap_right);
+    let (mx_m, mx_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.maximize);
+    let (mn_m, mn_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.minimize_or_restore);
+
     let window_mgmt = if floating_mode {
-        r#"
+        format!(
+            r#"
 # 5. Windows-style non-tiling floating window management
 unbind = SUPER, Left
 unbind = SUPER, Right
 unbind = SUPER, Up
 unbind = SUPER, Down
 
-general {
+general {{
     resize_on_border = true
     extend_border_grab_area = 12
-    snap {
+    snap {{
         enabled = true
         window_gap = 10
         monitor_gap = 10
         border_overlap = false
         respect_gaps = true
-    }
-}
-input {
+    }}
+}}
+input {{
     follow_mouse = 2
     float_switch_override_focus = 0
-}
-misc {
+}}
+misc {{
     new_float_force_onscreen = true
-}
+}}
 
 windowrulev2 = float, class:.*
 
-bind = SUPER, Left,  exec, $strawhat window snap-left
-bind = SUPER, Right, exec, $strawhat window snap-right
-bind = SUPER, Up,    exec, $strawhat window maximize
-bind = SUPER, Down,  exec, $strawhat window restore-or-minimize
+bind = {sl_m}, {sl_k}, exec, $strawhat window snap-left
+bind = {sr_m}, {sr_k}, exec, $strawhat window snap-right
+bind = {mx_m}, {mx_k}, exec, $strawhat window maximize
+bind = {mn_m}, {mn_k}, exec, $strawhat window restore-or-minimize
 bindrn = SUPER, mouse:272, exec, $strawhat window snap-at-cursor
 "#
-        .to_string()
+        )
     } else {
         "bindrn = SUPER, mouse:272, exec, $strawhat switcher click\n".to_string()
     };
@@ -306,14 +356,19 @@ unbind = SUPER, mouse:273
 unbind = SUPER, mouse_down
 unbind = SUPER, mouse_up
 unbind = SUPER SHIFT, S
+unbind = SUPER SHIFT, T
 unbind = SUPER, Tab
 unbind = SUPER SHIFT, Tab
+unbind = ALT, Tab
+unbind = ALT SHIFT, Tab
+unbind = SUPER, Q
 
-# 1. SUPER tap -> Overview; double-tap -> App Grid
-bindr = SUPER, Super_L, exec, $strawhat super
-# Windows-style visual switcher via SUPER + Tab / SUPER + Shift + Tab
-bind = SUPER, Tab, exec, $strawhat switcher next --hold
-bind = SUPER SHIFT, Tab, exec, $strawhat switcher prev --hold
+# 1. Overview; double-tap SUPER -> App Grid
+{ov_bind} = {ov_m}, {ov_k}, exec, $strawhat super
+# Windows-style visual switcher (Alt+Tab / Alt+Shift+Tab by default)
+bind = {sn_m}, {sn_k}, exec, $strawhat switcher next --hold
+bind = {sp_m}, {sp_k}, exec, $strawhat switcher prev --hold
+bind = {cl_m}, {cl_k}, exec, $strawhat window close
 
 # 2. KDE-style move/resize (native compositor path)
 bindm = SUPER, mouse:272, movewindow
@@ -333,7 +388,8 @@ bind = SUPER, mouse_down, exec, $strawhat zoom out
 bind = SUPER, mouse:274, exec, $strawhat zoom reset
 
 # 4. Windows-style region screenshot -> clipboard + Pictures/Screenshots
-bind = SUPER SHIFT, S, exec, $strawhat screenshot
+bind = {ss_m}, {ss_k}, exec, $strawhat screenshot
+bind = {oc_m}, {oc_k}, exec, $strawhat screenshot ocr
 {window_mgmt}
 # Instant overlay without compositor fade/slide artifacts
 layerrule = noanim, ^strawhat-
@@ -344,7 +400,22 @@ exec-once = $strawhat daemon
     )
 }
 
-pub fn render_sway_conf(bin: &str, floating_mode: bool) -> String {
+pub fn render_sway_conf(bin: &str, floating_mode: bool, shortcuts: &ShortcutsConfig) -> String {
+    let sc_ov = ShortcutsConfig::format_sway(&shortcuts.overview);
+    let sc_sn = ShortcutsConfig::format_sway(&shortcuts.switcher_next);
+    let sc_sp = ShortcutsConfig::format_sway(&shortcuts.switcher_prev);
+    let sc_ss = ShortcutsConfig::format_sway(&shortcuts.screenshot_region);
+    let sc_oc = ShortcutsConfig::format_sway(&shortcuts.screenshot_ocr);
+    let sc_cl = ShortcutsConfig::format_sway(&shortcuts.close_window);
+    let sc_sl = ShortcutsConfig::format_sway(&shortcuts.snap_left);
+    let sc_sr = ShortcutsConfig::format_sway(&shortcuts.snap_right);
+    let sc_mx = ShortcutsConfig::format_sway(&shortcuts.maximize);
+    let sc_mn = ShortcutsConfig::format_sway(&shortcuts.minimize_or_restore);
+    let ov_flag = if sc_ov.ends_with("Super_L") || sc_ov.ends_with("Super_R") {
+        "--release "
+    } else {
+        ""
+    };
     let window_mgmt = if floating_mode {
         format!(
             r#"
@@ -354,10 +425,10 @@ for_window [app_id=".*"] floating enable
 for_window [class=".*"] floating enable
 focus_follows_mouse no
 
-bindsym Mod4+Left  exec {bin} window snap-left
-bindsym Mod4+Right exec {bin} window snap-right
-bindsym Mod4+Up    exec {bin} window maximize
-bindsym Mod4+Down  exec {bin} window restore-or-minimize
+bindsym {sc_sl} exec {bin} window snap-left
+bindsym {sc_sr} exec {bin} window snap-right
+bindsym {sc_mx} exec {bin} window maximize
+bindsym {sc_mn} exec {bin} window restore-or-minimize
 "#
         )
     } else {
@@ -367,10 +438,11 @@ bindsym Mod4+Down  exec {bin} window restore-or-minimize
         r#"# Generated by `strawhat setup`
 # Include in ~/.config/sway/config via: include ~/.config/sway/strawhat.conf
 
-# 1. SUPER tap -> Overview; double-tap -> App Grid
-bindsym --release Mod4+Super_L exec {bin} super
-bindsym Mod4+Tab       exec {bin} switcher next --hold
-bindsym Mod4+Shift+Tab exec {bin} switcher prev --hold
+# 1. Overview; double-tap SUPER -> App Grid
+bindsym {ov_flag}{sc_ov} exec {bin} super
+bindsym {sc_sn} exec {bin} switcher next --hold
+bindsym {sc_sp} exec {bin} switcher prev --hold
+bindsym {sc_cl} exec {bin} window close
 
 # 2. KDE-style move/resize (native Sway)
 floating_modifier Mod4 normal
@@ -381,7 +453,8 @@ bindsym Mod4+button5 exec {bin} zoom out
 bindsym Mod4+button2 exec {bin} zoom reset
 
 # 4. Windows-style region screenshot -> clipboard + Pictures/Screenshots
-bindsym Mod4+Shift+s exec {bin} screenshot
+bindsym {sc_ss} exec {bin} screenshot
+bindsym {sc_oc} exec {bin} screenshot ocr
 {window_mgmt}
 # Start daemon
 exec {bin} daemon
@@ -389,7 +462,12 @@ exec {bin} daemon
     )
 }
 
-pub fn render_niri_kdl(bin: &str) -> String {
+pub fn render_niri_kdl(bin: &str, shortcuts: &ShortcutsConfig) -> String {
+    let sc_sn = ShortcutsConfig::format_niri(&shortcuts.switcher_next);
+    let sc_sp = ShortcutsConfig::format_niri(&shortcuts.switcher_prev);
+    let sc_ss = ShortcutsConfig::format_niri(&shortcuts.screenshot_region);
+    let sc_oc = ShortcutsConfig::format_niri(&shortcuts.screenshot_ocr);
+    let sc_cl = ShortcutsConfig::format_niri(&shortcuts.close_window);
     format!(
         r#"// Generated by `strawhat setup`
 // Include or paste into ~/.config/niri/config.kdl
@@ -397,10 +475,12 @@ pub fn render_niri_kdl(bin: &str) -> String {
 spawn-at-startup "{bin}" "daemon"
 
 binds {{
-    Mod+Shift+S {{ spawn "{bin}" "screenshot"; }}
+    {sc_ss} {{ spawn "{bin}" "screenshot"; }}
+    {sc_oc} {{ spawn "{bin}" "screenshot" "ocr"; }}
+    {sc_cl} {{ spawn "{bin}" "window" "close"; }}
     Mod+Space   {{ spawn "{bin}" "super"; }}
-    Mod+Tab     {{ spawn "{bin}" "switcher" "next" "--hold"; }}
-    Mod+Shift+Tab {{ spawn "{bin}" "switcher" "prev" "--hold"; }}
+    {sc_sn} {{ spawn "{bin}" "switcher" "next" "--hold"; }}
+    {sc_sp} {{ spawn "{bin}" "switcher" "prev" "--hold"; }}
     Mod+WheelScrollUp   cooldown-ms=0 {{ spawn "{bin}" "zoom" "in"; }}
     Mod+WheelScrollDown cooldown-ms=0 {{ spawn "{bin}" "zoom" "out"; }}
     Mod+MouseMiddle     {{ spawn "{bin}" "zoom" "reset"; }}
@@ -440,6 +520,26 @@ pub fn render_desktop_instructions(target: TargetCompositor, bin: &str) -> Strin
 }
 
 pub fn run_setup(compositor_arg: &str, mode_arg: &str, apply: bool) -> Result<(), String> {
+    let config = Config::load();
+    run_setup_with_config(compositor_arg, mode_arg, apply, &config)
+}
+
+pub fn apply_and_reload_config(config: &Config) -> Result<(), String> {
+    run_setup_with_config("auto", &config.window_mode, true, config)?;
+    if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let _ = std::process::Command::new("hyprctl").arg("reload").status();
+    } else if env::var_os("SWAYSOCK").is_some() {
+        let _ = std::process::Command::new("swaymsg").arg("reload").status();
+    }
+    Ok(())
+}
+
+pub fn run_setup_with_config(
+    compositor_arg: &str,
+    mode_arg: &str,
+    apply: bool,
+    config: &Config,
+) -> Result<(), String> {
     let floating_mode = match mode_arg.to_lowercase().as_str() {
         "floating" | "windows" => true,
         "tiling" => false,
@@ -452,10 +552,11 @@ pub fn run_setup(compositor_arg: &str, mode_arg: &str, apply: bool) -> Result<()
     let target = TargetCompositor::parse(compositor_arg)?.unwrap_or_else(TargetCompositor::detect);
     let bin = resolved_bin_path();
     let cfg = config_home();
+    let shortcuts = &config.shortcuts;
 
     match target {
         TargetCompositor::HyprlandLua => {
-            let content = render_hyprland_lua(&bin, floating_mode);
+            let content = render_hyprland_lua(&bin, floating_mode, shortcuts);
             if !apply {
                 print!("{content}");
                 return Ok(());
@@ -480,7 +581,7 @@ pub fn run_setup(compositor_arg: &str, mode_arg: &str, apply: bool) -> Result<()
             println!("Run `hyprctl reload` to activate keybinds.");
         }
         TargetCompositor::HyprlandConf => {
-            let content = render_hyprland_conf(&bin, floating_mode);
+            let content = render_hyprland_conf(&bin, floating_mode, shortcuts);
             if !apply {
                 print!("{content}");
                 return Ok(());
@@ -502,7 +603,7 @@ pub fn run_setup(compositor_arg: &str, mode_arg: &str, apply: bool) -> Result<()
             println!("Run `hyprctl reload` to activate keybinds.");
         }
         TargetCompositor::Sway => {
-            let content = render_sway_conf(&bin, floating_mode);
+            let content = render_sway_conf(&bin, floating_mode, shortcuts);
             if !apply {
                 print!("{content}");
                 return Ok(());
@@ -522,7 +623,7 @@ pub fn run_setup(compositor_arg: &str, mode_arg: &str, apply: bool) -> Result<()
             println!("Installed Sway config: {}", dest.display());
         }
         TargetCompositor::Niri => {
-            let content = render_niri_kdl(&bin);
+            let content = render_niri_kdl(&bin, shortcuts);
             if !apply {
                 print!("{content}");
                 return Ok(());
@@ -680,7 +781,8 @@ mod tests {
 
     #[test]
     fn generates_expected_configs() {
-        let lua = render_hyprland_lua("/home/u/.local/bin/strawhat", true);
+        let sc = ShortcutsConfig::default();
+        let lua = render_hyprland_lua("/home/u/.local/bin/strawhat", true, &sc);
         assert!(lua.contains("hl.unbind(\"SUPER + mouse_down\")"));
         assert!(lua.contains("hl.unbind(\"SUPER + SHIFT + S\")"));
         assert!(lua.contains("release = true"));
@@ -699,33 +801,36 @@ mod tests {
         assert!(lua.contains("zoom_detached_camera = false"));
         assert!(lua.contains("SUPER + mouse_up\",   hl.dsp.exec_cmd(strawhat_bin .. \" zoom in\")"));
         assert!(lua.contains("brave.*"));
-        assert!(lua.contains("SUPER + Tab"));
+        assert!(!lua.contains("|gtk.*|"));
+        assert!(lua.contains("ALT + Tab"));
         assert!(lua.contains("switcher next --hold"));
-        assert!(lua.contains("SUPER + SHIFT + Tab"));
+        assert!(lua.contains("ALT + SHIFT + Tab"));
         assert!(lua.contains("switcher prev --hold"));
-        assert!(!lua.contains("ALT + Tab"));
+        assert!(lua.contains("SUPER + Q"));
+        assert!(lua.contains("window close"));
+        assert!(!lua.contains("SUPER + Comma"));
 
-        let lua_tile = render_hyprland_lua("strawhat", false);
+        let lua_tile = render_hyprland_lua("strawhat", false, &sc);
         assert!(!lua_tile.contains("strawhat-float-default"));
         assert!(!lua_tile.contains("hyprbars"));
-        assert!(lua_tile.contains("SUPER + Tab"));
+        assert!(lua_tile.contains("ALT + Tab"));
 
-        let conf = render_hyprland_conf("strawhat", true);
+        let conf = render_hyprland_conf("strawhat", true, &sc);
         assert!(conf.contains("bindr = SUPER, Super_L"));
         assert!(conf.contains("bindm = SUPER, mouse:272, movewindow"));
         assert!(conf.contains("windowrulev2 = float, class:.*"));
         assert!(conf.contains("switcher next --hold"));
-        assert!(!conf.contains("ALT, Tab"));
+        assert!(conf.contains("ALT, Tab"));
+        assert!(conf.contains("ALT SHIFT, Tab"));
 
-        let sway = render_sway_conf("strawhat", true);
+        let sway = render_sway_conf("strawhat", true, &sc);
         assert!(sway.contains("floating_modifier Mod4 normal"));
         assert!(sway.contains("floating enable"));
         assert!(sway.contains("default_border normal 2"));
-        assert!(sway.contains("Mod4+Tab"));
-        assert!(!sway.contains("Mod1+Tab"));
+        assert!(sway.contains("Mod1+Tab"));
 
-        let niri = render_niri_kdl("strawhat");
+        let niri = render_niri_kdl("strawhat", &sc);
         assert!(niri.contains("spawn-at-startup"));
-        assert!(niri.contains("Mod+Tab"));
+        assert!(niri.contains("Alt+Tab"));
     }
 }

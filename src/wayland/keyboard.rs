@@ -1,3 +1,4 @@
+use crate::config::SwitcherHoldMod;
 use kbvm::lookup::LookupTable;
 use kbvm::xkb::diagnostic::{Diagnostic, DiagnosticHandler};
 use kbvm::xkb::Context as XkbContext;
@@ -33,8 +34,11 @@ pub enum KeyAction {
     End,
     SuperTap,
     SuperReleased,
+    AltReleased,
+    CtrlReleased,
     ScreenshotRegion,
     ScreenshotOcr,
+    CloseSelected,
     Char(String),
 }
 
@@ -100,8 +104,73 @@ impl KeyboardState {
         self.super_down_alone = false;
     }
 
-    pub fn is_super_down(&self) -> bool {
-        self.components.mods.contains(ModifierMask::SUPER)
+    pub fn is_hold_mod_down(&self, m: SwitcherHoldMod) -> bool {
+        match m {
+            SwitcherHoldMod::Alt => self.components.mods.contains(ModifierMask::ALT),
+            SwitcherHoldMod::Super => self.components.mods.contains(ModifierMask::SUPER),
+            SwitcherHoldMod::Ctrl => self.components.mods.contains(ModifierMask::CONTROL),
+        }
+    }
+
+    pub fn record_shortcut(
+        &mut self,
+        evdev_code: u32,
+        pressed: bool,
+    ) -> Option<Result<String, ()>> {
+        // Standalone Super tap
+        if evdev_code == 125 || evdev_code == 126 {
+            if pressed {
+                self.super_down_alone = true;
+                return None;
+            } else if self.super_down_alone {
+                self.super_down_alone = false;
+                return Some(Ok("SUPER + Super_L".to_string()));
+            }
+            return None;
+        }
+        // Ignore other modifier keys pressed/released alone
+        if matches!(evdev_code, 29 | 97 | 42 | 54 | 56 | 100) {
+            if pressed {
+                self.super_down_alone = false;
+            }
+            return None;
+        }
+        if !pressed {
+            return None;
+        }
+        self.super_down_alone = false;
+        if evdev_code == 1 {
+            return Some(Err(()));
+        }
+        let key_name = evdev_to_shortcut_name(evdev_code).or_else(|| {
+            let table = self.lookup.as_ref()?;
+            let kc = Keycode::from_evdev(evdev_code);
+            let mut lookup = table.lookup(self.components.group, ModifierMask(0), kc);
+            lookup.set_ctrl_transform(false);
+            for props in lookup {
+                if let Some(ch) = props.char().or_else(|| props.keysym().char()) {
+                    if ch.is_ascii_alphanumeric() {
+                        return Some(ch.to_ascii_uppercase().to_string());
+                    }
+                }
+            }
+            None
+        })?;
+        let mut parts: Vec<&str> = Vec::new();
+        if self.components.mods.contains(ModifierMask::SUPER) {
+            parts.push("SUPER");
+        }
+        if self.components.mods.contains(ModifierMask::ALT) {
+            parts.push("ALT");
+        }
+        if self.components.mods.contains(ModifierMask::CONTROL) {
+            parts.push("CTRL");
+        }
+        if self.components.mods.contains(ModifierMask::SHIFT) {
+            parts.push("SHIFT");
+        }
+        parts.push(&key_name);
+        Some(Ok(parts.join(" + ")))
     }
 
     pub fn on_key(&mut self, evdev_code: u32, pressed: bool) -> Option<KeyAction> {
@@ -116,6 +185,12 @@ impl KeyboardState {
             } else {
                 return Some(KeyAction::SuperReleased);
             }
+        }
+        if !pressed && (evdev_code == 56 || evdev_code == 100) {
+            return Some(KeyAction::AltReleased);
+        }
+        if !pressed && (evdev_code == 29 || evdev_code == 97) {
+            return Some(KeyAction::CtrlReleased);
         }
 
         if !pressed {
@@ -156,8 +231,14 @@ impl KeyboardState {
 
     fn translate_key(&self, evdev_code: u32) -> Option<KeyAction> {
         let ctrl = self.components.mods.contains(ModifierMask::CONTROL);
+        let alt = self.components.mods.contains(ModifierMask::ALT);
         let shift = self.components.mods.contains(ModifierMask::SHIFT);
         let logo = self.components.mods.contains(ModifierMask::SUPER);
+
+        // Layout-independent close selected window (Super+Q / Alt+Q)
+        if evdev_code == 16 && (logo || alt) && !ctrl {
+            return Some(KeyAction::CloseSelected);
+        }
 
         // Layout-independent global screenshot hotkeys (Super+Shift+S / Super+Shift+T)
         if logo && shift && !ctrl {
@@ -281,6 +362,85 @@ impl KeyboardState {
             _ => None,
         }
     }
+}
+
+fn evdev_to_shortcut_name(code: u32) -> Option<String> {
+    let s = match code {
+        2 => "1",
+        3 => "2",
+        4 => "3",
+        5 => "4",
+        6 => "5",
+        7 => "6",
+        8 => "7",
+        9 => "8",
+        10 => "9",
+        11 => "0",
+        12 => "Minus",
+        13 => "Equal",
+        14 => "BackSpace",
+        15 => "Tab",
+        16 => "Q",
+        17 => "W",
+        18 => "E",
+        19 => "R",
+        20 => "T",
+        21 => "Y",
+        22 => "U",
+        23 => "I",
+        24 => "O",
+        25 => "P",
+        26 => "BracketLeft",
+        27 => "BracketRight",
+        28 | 96 => "Return",
+        30 => "A",
+        31 => "S",
+        32 => "D",
+        33 => "F",
+        34 => "G",
+        35 => "H",
+        36 => "J",
+        37 => "K",
+        38 => "L",
+        39 => "Semicolon",
+        40 => "Apostrophe",
+        41 => "Grave",
+        43 => "Backslash",
+        44 => "Z",
+        45 => "X",
+        46 => "C",
+        47 => "V",
+        48 => "B",
+        49 => "N",
+        50 => "M",
+        51 => "Comma",
+        52 => "Period",
+        53 => "Slash",
+        57 => "Space",
+        59 => "F1",
+        60 => "F2",
+        61 => "F3",
+        62 => "F4",
+        63 => "F5",
+        64 => "F6",
+        65 => "F7",
+        66 => "F8",
+        67 => "F9",
+        68 => "F10",
+        87 => "F11",
+        88 => "F12",
+        102 => "Home",
+        103 => "Up",
+        104 => "Page_Up",
+        105 => "Left",
+        106 => "Right",
+        107 => "End",
+        108 => "Down",
+        109 => "Page_Down",
+        111 => "Delete",
+        _ => return None,
+    };
+    Some(s.to_string())
 }
 
 fn is_repeatable(action: &KeyAction) -> bool {

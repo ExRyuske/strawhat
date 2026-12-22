@@ -2,8 +2,9 @@ use crate::apps::icons::IconCache;
 use crate::apps::AppRegistry;
 use crate::compositor::WindowInfo;
 use crate::ui::draw::{
-    draw_context_menu_box, draw_grid_dots_icon, draw_icon_or_badge, draw_shadow_rounded_rect,
-    draw_tooltip_pill, fill_rect, fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
+    draw_context_menu_box, draw_gear_icon, draw_grid_dots_icon, draw_icon_or_badge,
+    draw_shadow_rounded_rect, draw_tooltip_pill, fill_rect, fill_rounded_rect, stroke_rounded_rect,
+    theme, TextRenderer,
 };
 use crate::ui::overview::RectF;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -24,6 +25,7 @@ pub struct DockItem {
 pub enum DockHit {
     App(usize),
     AppsLauncher,
+    Settings,
     MenuPin(usize),
     MenuNewWindow(usize),
     MenuClose(usize),
@@ -274,7 +276,7 @@ impl DockState {
         if pinned_n > 0 || run_n > 0 {
             w += 15.0 * s; // separator before launcher
         }
-        w += slot_w; // AppsLauncher button
+        w += slot_w + gap + slot_w; // AppsLauncher + Settings buttons
         w
     }
 
@@ -656,6 +658,40 @@ impl DockState {
             hovered_tip = Some((l_rect.x + l_rect.w * 0.5, "Приложения".to_string()));
         }
         self.hit_regions.push((l_rect, l_hit));
+        cx += slot_w + gap;
+
+        // Settings gear button
+        let s_hit = DockHit::Settings;
+        let s_hovered = self.hover == Some(s_hit);
+        let s_rect = RectF {
+            x: cx,
+            y: pill_y + 3.0 * s,
+            w: slot_w,
+            h: pill_h - 6.0 * s,
+        };
+        if s_hovered {
+            fill_rounded_rect(
+                pixmap,
+                s_rect.x,
+                s_rect.y,
+                s_rect.w,
+                s_rect.h,
+                12.0 * s,
+                theme::hover_overlay(),
+            );
+        }
+        let s_lift = if s_hovered { -2.0 * s } else { 0.0 };
+        draw_gear_icon(
+            pixmap,
+            s_rect.x + s_rect.w * 0.5,
+            pill_y + pill_h * 0.5 + s_lift,
+            9.4 * s,
+            theme::text(),
+        );
+        if s_hovered {
+            hovered_tip = Some((s_rect.x + s_rect.w * 0.5, "Настройки".to_string()));
+        }
+        self.hit_regions.push((s_rect, s_hit));
 
         // Context menu (above pill) OR hover tooltip pill (above pill)
         if let Some(menu) = self.context_menu.clone() {

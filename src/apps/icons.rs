@@ -1,5 +1,6 @@
-use crate::config::home_dir;
-use std::collections::HashMap;
+use crate::config::{expand_tilde, home_dir};
+use std::collections::{HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
@@ -16,6 +17,15 @@ impl IconCache {
             cache: HashMap::new(),
             path_cache: HashMap::new(),
             search_roots: build_icon_roots(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_roots(search_roots: Vec<PathBuf>) -> Self {
+        Self {
+            cache: HashMap::new(),
+            path_cache: HashMap::new(),
+            search_roots,
         }
     }
 
@@ -37,22 +47,63 @@ impl IconCache {
     }
 
     fn resolve_path(&self, icon: &str, target_size: u32) -> Option<PathBuf> {
-        let direct = Path::new(icon);
-        if direct.is_absolute() && direct.is_file() {
-            return Some(direct.to_path_buf());
+        let cleaned = icon.trim().trim_matches(|c| c == '"' || c == '\'');
+        if cleaned.is_empty() {
+            return None;
         }
-        let stem = icon
+        let direct = expand_tilde(Path::new(cleaned));
+        if direct.is_absolute() && direct.is_file() {
+            let ext = direct
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "png" || ext == "svg" {
+                return Some(direct);
+            }
+        }
+        let stem = cleaned
             .strip_suffix(".png")
-            .or_else(|| icon.strip_suffix(".svg"))
-            .unwrap_or(icon);
+            .or_else(|| cleaned.strip_suffix(".svg"))
+            .unwrap_or(cleaned);
+
+        let mut stems = vec![stem.to_string()];
+        let lower = stem.to_ascii_lowercase();
+        if lower != stem {
+            stems.push(lower.clone());
+        }
+        if let Some(last) = stem.rsplit('.').next() {
+            if last != stem && !last.is_empty() {
+                let last_low = last.to_ascii_lowercase();
+                if !stems.contains(&last_low) {
+                    stems.push(last_low);
+                }
+            }
+        }
 
         let preferred_sizes: &[&str] = if target_size >= 48 {
             &[
-                "scalable", "128x128", "64x64", "96x96", "48x48", "256x256", "32x32", "512x512",
+                "scalable",
+                "256x256",
+                "128x128",
+                "64x64",
+                "96x96",
+                "48x48",
+                "512x512",
+                "32x32",
+                "24x24",
+                "16x16",
+                "1024x1024",
             ]
         } else {
-            &["scalable", "48x48", "32x32", "64x64", "24x24", "128x128"]
+            &[
+                "scalable", "48x48", "32x32", "64x64", "24x24", "128x128", "256x256", "512x512",
+                "96x96", "22x22", "16x16",
+            ]
         };
+        let alt_sizes: &[&str] = &[
+            "scalable", "48", "64", "32", "128", "256", "512", "96", "24", "22", "16", "symbolic",
+        ];
         let categories = [
             "apps",
             "devices",
@@ -63,54 +114,71 @@ impl IconCache {
             "status",
         ];
 
-        // Check icon theme hierarchies
-        for root in &self.search_roots {
-            if !root.is_dir() {
-                continue;
-            }
-            // Flat pixmaps check
-            if root.ends_with("pixmaps") {
+        for s in &stems {
+            // Check icon theme hierarchies + flat pixmap/icon roots
+            for root in &self.search_roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                // Direct flat file check (pixmaps, ~/.icons, /usr/share/icons)
                 for ext in ["svg", "png"] {
-                    let cand = root.join(format!("{stem}.{ext}"));
-                    if cand.is_file() {
-                        return Some(cand);
+                    let flat = root.join(format!("{s}.{ext}"));
+                    if flat.is_file() {
+                        return Some(flat);
                     }
                 }
-                continue;
-            }
-            for sz in preferred_sizes {
+                if root.ends_with("pixmaps") {
+                    continue;
+                }
+                // Standard <size>/<category>/<name>.<ext>
+                for sz in preferred_sizes {
+                    for cat in categories {
+                        for ext in ["svg", "png"] {
+                            let cand = root.join(sz).join(cat).join(format!("{s}.{ext}"));
+                            if cand.is_file() {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+                // Breeze / Papirus <category>/<size>/<name>.<ext>
                 for cat in categories {
-                    for ext in ["svg", "png"] {
-                        let cand = root.join(sz).join(cat).join(format!("{stem}.{ext}"));
-                        if cand.is_file() {
-                            return Some(cand);
-                        }
-                        // Papirus/Adwaita sometimes have apps/64/... layout
-                        let cand_alt = root.join(cat).join(sz).join(format!("{stem}.{ext}"));
-                        if cand_alt.is_file() {
-                            return Some(cand_alt);
+                    for sz in alt_sizes {
+                        for ext in ["svg", "png"] {
+                            let cand = root.join(cat).join(sz).join(format!("{s}.{ext}"));
+                            if cand.is_file() {
+                                return Some(cand);
+                            }
                         }
                     }
                 }
-            }
-            // Numeric folders like 64x64@2x or 48
-            if let Ok(entries) = fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_dir() {
-                        continue;
-                    }
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name == "scalable"
-                        || name.starts_with("64")
-                        || name.starts_with("48")
-                        || name.starts_with("128")
-                    {
-                        for cat in categories {
-                            for ext in ["svg", "png"] {
-                                let cand = p.join(cat).join(format!("{stem}.{ext}"));
-                                if cand.is_file() {
-                                    return Some(cand);
+                // Any remaining numeric/scaled folders (e.g. 64x64@2x, 256x256@2x)
+                if let Ok(entries) = fs::read_dir(root) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if !p.is_dir() {
+                            continue;
+                        }
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name == "scalable"
+                            || name.starts_with("1024")
+                            || name.starts_with("512")
+                            || name.starts_with("256")
+                            || name.starts_with("128")
+                            || name.starts_with("96")
+                            || name.starts_with("64")
+                            || name.starts_with("48")
+                            || name.starts_with("32")
+                            || name.starts_with("24")
+                            || name.starts_with("22")
+                            || name.starts_with("16")
+                        {
+                            for cat in categories {
+                                for ext in ["svg", "png"] {
+                                    let cand = p.join(cat).join(format!("{s}.{ext}"));
+                                    if cand.is_file() {
+                                        return Some(cand);
+                                    }
                                 }
                             }
                         }
@@ -122,35 +190,167 @@ impl IconCache {
     }
 }
 
+fn config_home() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"))
+}
+
+fn detect_system_icon_themes(bases: &[PathBuf]) -> Vec<String> {
+    let cfg = config_home();
+    let mut initial = Vec::new();
+    let mut push_unique = |name: &str| {
+        let t = name.trim().trim_matches(|c| c == '"' || c == '\'');
+        if !t.is_empty() && !initial.iter().any(|x: &String| x == t) {
+            initial.push(t.to_string());
+        }
+    };
+
+    for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        if let Ok(content) = fs::read_to_string(cfg.join(rel)) {
+            for line in content.lines() {
+                if let Some(val) = line.trim().strip_prefix("gtk-icon-theme-name=") {
+                    push_unique(val);
+                }
+            }
+        }
+    }
+    if let Ok(content) = fs::read_to_string(cfg.join("kdeglobals")) {
+        let mut in_icons = false;
+        for line in content.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                in_icons = t == "[Icons]";
+                continue;
+            }
+            if in_icons {
+                if let Some(val) = t.strip_prefix("Theme=") {
+                    push_unique(val);
+                }
+            }
+        }
+    }
+    for rel in ["qt6ct/qt6ct.conf", "qt5ct/qt5ct.conf"] {
+        if let Ok(content) = fs::read_to_string(cfg.join(rel)) {
+            for line in content.lines() {
+                if let Some(val) = line.trim().strip_prefix("icon_theme=") {
+                    push_unique(val);
+                }
+            }
+        }
+    }
+
+    // Follow `Inherits=` one level deep from each detected theme's index.theme
+    let mut out = Vec::new();
+    for theme in initial {
+        if !out.contains(&theme) {
+            out.push(theme.clone());
+        }
+        for base in bases {
+            let idx = base.join(&theme).join("index.theme");
+            if let Ok(content) = fs::read_to_string(idx) {
+                for line in content.lines() {
+                    if let Some(val) = line.trim().strip_prefix("Inherits=") {
+                        for parent in val.split(',') {
+                            let p = parent.trim();
+                            if !p.is_empty() && !out.iter().any(|x| x == p) {
+                                out.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn build_icon_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
     let home = home_dir();
-    let bases = [
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let data_dirs = env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+
+    let mut bases = vec![
+        data_home.join("icons"),
         home.join(".local/share/icons"),
-        PathBuf::from("/usr/local/share/icons"),
-        PathBuf::from("/usr/share/icons"),
-        home.join(".local/share/flatpak/exports/share/icons"),
-        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+        home.join(".icons"),
     ];
-    let themes = [
+    for part in data_dirs.split(':') {
+        if !part.is_empty() {
+            bases.push(PathBuf::from(part).join("icons"));
+        }
+    }
+    bases.push(PathBuf::from("/usr/local/share/icons"));
+    bases.push(PathBuf::from("/usr/share/icons"));
+    bases.push(home.join(".local/share/flatpak/exports/share/icons"));
+    bases.push(PathBuf::from("/var/lib/flatpak/exports/share/icons"));
+    let mut seen_bases = HashSet::new();
+    bases.retain(|b| seen_bases.insert(b.clone()));
+
+    let mut themes = detect_system_icon_themes(&bases);
+    for fallback in [
         "Papirus-Dark",
         "Papirus",
         "breeze-dark",
         "breeze",
         "Adwaita",
         "hicolor",
-    ];
+    ] {
+        if !themes.iter().any(|t| t == fallback) {
+            themes.push(fallback.to_string());
+        }
+    }
+
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_dir = |p: PathBuf| {
+        if p.is_dir() && seen.insert(p.clone()) {
+            roots.push(p);
+        }
+    };
+
     for base in &bases {
-        for theme in themes {
-            let p = base.join(theme);
-            if p.is_dir() {
-                roots.push(p);
+        for theme in &themes {
+            push_dir(base.join(theme));
+        }
+    }
+    // Include any remaining installed icon themes
+    for base in &bases {
+        if let Ok(entries) = fs::read_dir(base) {
+            let mut extra: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            extra.sort();
+            for p in extra {
+                push_dir(p);
             }
         }
     }
-    let pixmaps = PathBuf::from("/usr/share/pixmaps");
-    if pixmaps.is_dir() {
-        roots.push(pixmaps);
+    // Flat pixmaps and flat icon bases (e.g. /usr/share/pixmaps/discord.png or ~/.icons/discord.png)
+    push_dir(home.join(".local/share/pixmaps"));
+    push_dir(PathBuf::from("/usr/local/share/pixmaps"));
+    push_dir(PathBuf::from("/usr/share/pixmaps"));
+    for part in data_dirs.split(':') {
+        if !part.is_empty() {
+            push_dir(PathBuf::from(part).join("pixmaps"));
+        }
+    }
+    for flat_base in [
+        home.join(".icons"),
+        home.join(".local/share/icons"),
+        PathBuf::from("/usr/share/icons"),
+    ] {
+        push_dir(flat_base);
     }
     roots
 }
@@ -286,4 +486,36 @@ fn decode_and_scale_png(data: &[u8], target_size: u32) -> Option<Pixmap> {
         None,
     );
     Some(dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_256x256_only_breeze_and_rdns_icons() {
+        let base = env::temp_dir().join(format!("strawhat-icons-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hicolor_256 = base.join("hicolor/256x256/apps");
+        let breeze_48 = base.join("breeze/apps/48");
+        fs::create_dir_all(&hicolor_256).unwrap();
+        fs::create_dir_all(&breeze_48).unwrap();
+
+        let disc_png = hicolor_256.join("discord.png");
+        fs::write(&disc_png, b"fake").unwrap();
+        let breeze_svg = breeze_48.join("vesktop.svg");
+        fs::write(&breeze_svg, b"<svg/>").unwrap();
+
+        let cache = IconCache::with_roots(vec![base.join("breeze"), base.join("hicolor")]);
+        assert_eq!(cache.resolve_path("discord", 24), Some(disc_png.clone()));
+        assert_eq!(cache.resolve_path("discord", 64), Some(disc_png.clone()));
+        assert_eq!(cache.resolve_path("Discord", 32), Some(disc_png.clone()));
+        assert_eq!(
+            cache.resolve_path("com.discordapp.Discord", 32),
+            Some(disc_png)
+        );
+        assert_eq!(cache.resolve_path("vesktop", 32), Some(breeze_svg));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

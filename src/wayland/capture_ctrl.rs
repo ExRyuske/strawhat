@@ -442,6 +442,212 @@ impl AppState {
         res
     }
 
+    pub(super) fn start_async_toplevel_captures(&mut self, qh: &QueueHandle<Self>) {
+        if !self.async_cap_map.is_empty() {
+            return;
+        }
+        let (Some(copy_mgr), Some(top_src_mgr)) =
+            (self.ext_copy_mgr.clone(), self.ext_top_src_mgr.clone())
+        else {
+            return;
+        };
+        for entry in &self.ext_toplevels {
+            if entry.closed || entry.identifier.is_empty() {
+                continue;
+            }
+            let cap_id = self.next_cap_id;
+            self.next_cap_id += 1;
+            let source = top_src_mgr.create_source(&entry.handle, qh, ());
+            let session = copy_mgr.create_session(
+                &source,
+                ext_image_copy_capture_manager_v1::Options::empty(),
+                qh,
+                cap_id,
+            );
+            self.ext_caps.insert(
+                cap_id,
+                ExtCapJob {
+                    _source: source,
+                    session,
+                    frame: None,
+                    width: 0,
+                    height: 0,
+                    formats: Vec::new(),
+                    shm_buf: None,
+                    transform: wl_output::Transform::Normal,
+                    done_meta: false,
+                    ready: false,
+                    failed: false,
+                    stopped: false,
+                },
+            );
+            self.async_cap_map.insert(cap_id, entry.identifier.clone());
+        }
+        if !self.async_cap_map.is_empty() {
+            self.async_cap_deadline = Some(Instant::now() + Duration::from_millis(700));
+            if let Some(conn) = &self.conn {
+                let _ = conn.flush();
+            }
+        }
+    }
+
+    pub(super) fn cancel_async_toplevel_captures(&mut self) {
+        if self.async_cap_map.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = self.async_cap_map.drain().map(|(id, _)| id).collect();
+        self.async_cap_deadline = None;
+        for id in ids {
+            if let Some(job) = self.ext_caps.remove(&id) {
+                if let Some(frame) = job.frame {
+                    frame.destroy();
+                }
+                job.session.destroy();
+                job._source.destroy();
+            }
+        }
+    }
+
+    pub(super) fn poll_async_toplevel_captures(&mut self, qh: &QueueHandle<Self>) {
+        if self.async_cap_map.is_empty() {
+            return;
+        }
+        let timed_out = self
+            .async_cap_deadline
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(true);
+        if timed_out {
+            self.cancel_async_toplevel_captures();
+            return;
+        }
+
+        let Some(shm) = self.shm.clone() else {
+            self.cancel_async_toplevel_captures();
+            return;
+        };
+
+        let mut finished: Vec<(u64, String)> = Vec::new();
+        let active_ids: Vec<(u64, String)> = self
+            .async_cap_map
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        for (id, ident) in active_ids {
+            let Some(job) = self.ext_caps.get_mut(&id) else {
+                finished.push((id, ident));
+                continue;
+            };
+            if job.done_meta && job.frame.is_none() && !job.stopped && !job.failed {
+                if let Some(fmt) = pick_preferred_shm_format(&job.formats) {
+                    if let Ok(buf) =
+                        ShmBuffer::create(&shm, qh, job.width, job.height, fmt, BufferSlot::Capture)
+                    {
+                        let frame = job.session.create_frame(qh, id);
+                        frame.attach_buffer(&buf.buffer);
+                        frame.damage_buffer(0, 0, job.width as i32, job.height as i32);
+                        frame.capture();
+                        job.shm_buf = Some(buf);
+                        job.frame = Some(frame);
+                    } else {
+                        job.failed = true;
+                    }
+                } else {
+                    job.failed = true;
+                }
+            }
+            if job.ready || job.failed || job.stopped {
+                finished.push((id, ident));
+            }
+        }
+
+        let mut any_updated = false;
+        for (id, ident) in finished {
+            self.async_cap_map.remove(&id);
+            if let Some(job) = self.ext_caps.remove(&id) {
+                if job.ready {
+                    if let Some(buf) = &job.shm_buf {
+                        if let Some(pm) = convert_shm_to_pixmap(
+                            buf.data(),
+                            buf.width,
+                            buf.height,
+                            buf.stride,
+                            buf.format,
+                            job.transform,
+                        ) {
+                            let scaled = crate::ui::draw::downscale_to_max_dim(&pm, 640, 400);
+                            let matched_ext = self
+                                .ext_toplevels
+                                .iter()
+                                .find(|e| !e.closed && e.identifier == ident)
+                                .map(|e| (e.app_id.clone(), e.title.clone()));
+                            match &mut self.active_mode {
+                                ActiveMode::Overview(ov) => {
+                                    let mut ov_changed = false;
+                                    for w in &mut ov.windows {
+                                        let hit = w.info.stable_id.as_deref()
+                                            == Some(ident.as_str())
+                                            || matched_ext
+                                                .as_ref()
+                                                .map(|(aid, ttl)| {
+                                                    w.info.app_id.eq_ignore_ascii_case(aid)
+                                                        && &w.info.title == ttl
+                                                })
+                                                .unwrap_or(false);
+                                        if hit {
+                                            w.thumbnail = Some(scaled.clone());
+                                            self.thumb_cache
+                                                .insert(w.info.id.clone(), scaled.clone());
+                                            ov_changed = true;
+                                            any_updated = true;
+                                        }
+                                    }
+                                    if ov_changed {
+                                        ov.invalidate_stage();
+                                    }
+                                }
+                                ActiveMode::Switcher(sw) => {
+                                    for w in &mut sw.windows {
+                                        let hit = w.info.stable_id.as_deref()
+                                            == Some(ident.as_str())
+                                            || matched_ext
+                                                .as_ref()
+                                                .map(|(aid, ttl)| {
+                                                    w.info.app_id.eq_ignore_ascii_case(aid)
+                                                        && &w.info.title == ttl
+                                                })
+                                                .unwrap_or(false);
+                                        if hit {
+                                            let sw_pm = crate::ui::draw::downscale_to_max_dim(
+                                                &scaled, 480, 320,
+                                            );
+                                            w.thumbnail = Some(sw_pm);
+                                            self.thumb_cache
+                                                .insert(w.info.id.clone(), scaled.clone());
+                                            any_updated = true;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            self.thumb_cache.insert(ident, scaled);
+                        }
+                    }
+                }
+                if let Some(frame) = job.frame {
+                    frame.destroy();
+                }
+                job.session.destroy();
+                job._source.destroy();
+            }
+        }
+        if self.async_cap_map.is_empty() {
+            self.async_cap_deadline = None;
+        }
+        if any_updated {
+            self.needs_redraw = true;
+        }
+    }
+
     pub(super) fn collect_window_snapshots(
         &mut self,
         capture_thumbs: bool,

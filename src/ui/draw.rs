@@ -585,18 +585,7 @@ pub fn downscale_to_max_dim(src: &Pixmap, max_w: u32, max_h: u32) -> Pixmap {
     let Some(mut dst) = Pixmap::new(dw, dh) else {
         return src.clone();
     };
-    let paint = PixmapPaint {
-        quality: FilterQuality::Bilinear,
-        ..PixmapPaint::default()
-    };
-    dst.draw_pixmap(
-        0,
-        0,
-        src.as_ref(),
-        &paint,
-        Transform::from_scale(dw as f32 / sw as f32, dh as f32 / sh as f32),
-        None,
-    );
+    blit_pixmap_nearest(&mut dst, src, 0.0, 0.0, dw as f32, dh as f32);
     dst
 }
 
@@ -971,6 +960,59 @@ pub fn draw_pixmap_fit(dst: &mut Pixmap, src: &Pixmap, x: f32, y: f32, w: f32, h
     );
 }
 
+pub fn draw_gear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    let row_step = r * 0.766;
+    let half_w = r * 0.86;
+    let bar_w = (r * 0.19).max(1.6);
+    let knob_r = (r * 0.255).max(2.1);
+
+    let rows = [
+        (cy - row_step, cx - r * 0.32),
+        (cy, cx + r * 0.32),
+        (cy + row_step, cx - r * 0.18),
+    ];
+
+    let mut track_paint = Paint::default();
+    let track_color = Color::from_rgba(
+        color.red(),
+        color.green(),
+        color.blue(),
+        color.alpha() * 0.58,
+    )
+    .unwrap_or(color);
+    track_paint.set_color(track_color);
+    track_paint.anti_alias = true;
+    let track_stroke = Stroke {
+        width: bar_w,
+        line_cap: LineCap::Round,
+        ..Stroke::default()
+    };
+
+    let mut knob_paint = Paint::default();
+    knob_paint.set_color(color);
+    knob_paint.anti_alias = true;
+
+    for &(ry, kx) in &rows {
+        let mut line = PathBuilder::new();
+        line.move_to(cx - half_w, ry);
+        line.line_to(cx + half_w, ry);
+        if let Some(p) = line.finish() {
+            pixmap.stroke_path(&p, &track_paint, &track_stroke, Transform::identity(), None);
+        }
+        let mut knob = PathBuilder::new();
+        knob.push_circle(kx, ry, knob_r);
+        if let Some(p) = knob.finish() {
+            pixmap.fill_path(
+                &p,
+                &knob_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+}
+
 pub fn draw_search_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
     let mut pb = PathBuilder::new();
     pb.push_circle(cx - r * 0.15, cy - r * 0.15, r * 0.65);
@@ -1063,6 +1105,19 @@ pub fn draw_icon_or_badge(
         if let Some(pm) = icons.get(name, icon_req) {
             draw_pixmap_fit(pixmap, pm, x, y, size, size);
             return;
+        }
+    }
+    if !fallback_label.trim().is_empty() {
+        if let Some(pm) = icons.get(fallback_label, icon_req) {
+            draw_pixmap_fit(pixmap, pm, x, y, size, size);
+            return;
+        }
+        let lower = fallback_label.trim().to_ascii_lowercase();
+        if lower != fallback_label {
+            if let Some(pm) = icons.get(&lower, icon_req) {
+                draw_pixmap_fit(pixmap, pm, x, y, size, size);
+                return;
+            }
         }
     }
     text.draw_fallback_badge(pixmap, x, y, size, fallback_label);

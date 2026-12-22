@@ -252,6 +252,7 @@ pub(super) enum ActiveMode {
     None,
     Overview(OverviewState),
     Switcher(SwitcherState),
+    Settings(SettingsState),
     Screenshot(ScreenshotState),
     Magnifier(MagnifierState),
 }

@@ -34,8 +34,8 @@ pub fn window_has_csd(win: &WindowInfo, cache: &mut HashMap<i32, bool>) -> bool 
         let maps_path = format!("/proc/{}/maps", win.pid);
         if let Ok(maps) = fs::read_to_string(&maps_path) {
             let lower = maps.to_ascii_lowercase();
-            let has_qt = lower.contains("libqt5core") || lower.contains("libqt6core");
             let has_csd_lib = lower.contains("libadwaita")
+                || lower.contains("libhandy")
                 || lower.contains("libxul")
                 || lower.contains("chromium")
                 || lower.contains("electron")
@@ -44,8 +44,7 @@ pub fn window_has_csd(win: &WindowInfo, cache: &mut HashMap<i32, bool>) -> bool 
                 || lower.contains("/chrome")
                 || lower.contains("/vivaldi")
                 || lower.contains("/opera")
-                || lower.contains("/msedge")
-                || (!has_qt && (lower.contains("libgtk-3") || lower.contains("libgtk-4")));
+                || lower.contains("/msedge");
             cache.insert(win.pid, has_csd_lib);
             if has_csd_lib {
                 return true;
@@ -57,7 +56,6 @@ pub fn window_has_csd(win: &WindowInfo, cache: &mut HashMap<i32, bool>) -> bool 
         "org.cachyos.",
         "org.gnome.",
         "gnome-",
-        "gtk",
         "firefox",
         "zen",
         "librewolf",
@@ -90,10 +88,7 @@ pub fn window_has_csd(win: &WindowInfo, cache: &mut HashMap<i32, bool>) -> bool 
         "lutris",
         "heroic",
         "nautilus",
-        "thunar",
         "gedit",
-        "pavucontrol",
-        "blueman",
         "bottles",
         "flatseal",
         "loupe",
@@ -365,5 +360,47 @@ pub fn render_snap_preview(pixmap: &mut Pixmap, rect: RectF, scale: f32) {
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(app_id: &str) -> WindowInfo {
+        WindowInfo {
+            id: "0x1".into(),
+            stable_id: None,
+            title: app_id.into(),
+            app_id: app_id.into(),
+            workspace_id: "1".into(),
+            workspace_name: "1".into(),
+            monitor: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            floating: true,
+            focused: true,
+            minimized: false,
+            fullscreen: false,
+            pid: 0,
+        }
+    }
+
+    #[test]
+    fn csd_detection_keeps_faugus_and_standard_gtk_with_titlebar() {
+        let mut cache = HashMap::new();
+        assert!(!window_has_csd(&mk("faugus-launcher"), &mut cache));
+        assert!(!window_has_csd(
+            &mk("io.github.Faugus.faugus-launcher"),
+            &mut cache
+        ));
+        assert!(!window_has_csd(&mk("pavucontrol"), &mut cache));
+        assert!(!window_has_csd(&mk("thunar"), &mut cache));
+        assert!(window_has_csd(&mk("brave-origin-bin"), &mut cache));
+        assert!(window_has_csd(&mk("discord"), &mut cache));
+        assert!(window_has_csd(&mk("firefox"), &mut cache));
+        assert!(window_has_csd(&mk("org.gnome.Nautilus"), &mut cache));
     }
 }

@@ -2,12 +2,13 @@ use crate::apps::icons::IconCache;
 use crate::apps::{score_window, AppRegistry, DesktopApp};
 use crate::compositor::{WindowInfo, WorkspaceInfo};
 use crate::ui::dock::{DockHit, DockState};
+#[cfg(test)]
+use crate::ui::draw::{crop_and_tint_wallpaper, downscale_blur_pixmap};
 use crate::ui::draw::{
-    crop_and_tint_wallpaper, downscale_blur_pixmap, downscale_to_max_dim, draw_close_icon,
-    draw_context_menu_box, draw_icon_or_badge, draw_pixmap_contain_rounded,
-    draw_pixmap_contain_rounded_fast, draw_pixmap_cover_rounded, draw_pixmap_cover_rounded_fast,
-    draw_search_icon, draw_shadow_rounded_rect, fill_rect, fill_rounded_rect, stroke_rounded_rect,
-    theme, TextRenderer,
+    downscale_to_max_dim, draw_close_icon, draw_context_menu_box, draw_icon_or_badge,
+    draw_pixmap_contain_rounded, draw_pixmap_contain_rounded_fast, draw_pixmap_cover_rounded,
+    draw_pixmap_cover_rounded_fast, draw_search_icon, draw_shadow_rounded_rect, fill_rect,
+    fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
 };
 use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 
@@ -49,6 +50,7 @@ pub enum HitTarget {
     HiddenFolder,
     HiddenBack,
     AppMenuPin(String),
+    AppMenuNewWindow(String),
     AppMenuToggleHide(String),
     SearchWindowRow(usize),
     SearchAppRow(usize),
@@ -158,6 +160,7 @@ pub struct OverviewState {
 }
 
 impl OverviewState {
+    #[cfg(test)]
     pub fn new(
         mode: OverlayViewMode,
         backdrop: Option<Pixmap>,
@@ -225,6 +228,90 @@ impl OverviewState {
             cached_ws_borders: Vec::new(),
             cached_win_overlays: Vec::new(),
         }
+    }
+
+    pub fn invalidate_stage(&mut self) {
+        self.windows_rev = self.windows_rev.wrapping_add(1);
+        self.cached_stage = None;
+        self.cached_stage_key = None;
+    }
+
+    pub fn new_with_precomputed(
+        mode: OverlayViewMode,
+        blurred_backdrop: Option<Pixmap>,
+        wall_center: Option<Pixmap>,
+        wall_dim: Option<Pixmap>,
+        mut windows: Vec<OverviewWindow>,
+        mut workspaces: Vec<WorkspaceInfo>,
+        monitor_aspect: f32,
+    ) -> Self {
+        for win in &mut windows {
+            if let Some(pm) = win.thumbnail.take() {
+                win.thumbnail = Some(downscale_to_max_dim(&pm, 640, 400));
+            }
+        }
+        if workspaces.is_empty() {
+            workspaces.push(WorkspaceInfo {
+                id: "1".to_string(),
+                name: "1".to_string(),
+                monitor: String::new(),
+                active: true,
+                window_count: windows.len(),
+            });
+        }
+        let active_idx = workspaces.iter().position(|w| w.active).unwrap_or(0);
+        let ar = monitor_aspect.clamp(1.1, 2.6);
+        Self {
+            mode,
+            backdrop: blurred_backdrop,
+            wall_center,
+            wall_dim,
+            windows,
+            workspaces,
+            monitor_aspect: ar,
+            selected_ws_idx: active_idx,
+            carousel_pos: active_idx as f32,
+            carousel_target: active_idx as f32,
+            carousel_from: active_idx as f32,
+            search_query: String::new(),
+            search_all_selected: false,
+            hidden_apps: Vec::new(),
+            viewing_hidden_folder: false,
+            app_menu: None,
+            selected_index: 0,
+            hover_target: None,
+            drag_window: None,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            anim_progress: 0.0,
+            caret_visible: true,
+            hit_regions: Vec::new(),
+            dock: DockState::new(),
+            windows_rev: 0,
+            cached_bg: None,
+            cached_stage: None,
+            cached_stage_key: None,
+            cached_stage_hits: Vec::new(),
+            cached_minimap_rings: Vec::new(),
+            cached_ws_borders: Vec::new(),
+            cached_win_overlays: Vec::new(),
+        }
+    }
+
+    pub fn app_is_running(&self, app: &DesktopApp, apps: &AppRegistry) -> bool {
+        let did_low = app.desktop_id.to_ascii_lowercase();
+        let name_low = app.name.to_ascii_lowercase();
+        let bin_low = app.exec_bin.to_ascii_lowercase();
+        self.windows.iter().any(|w| {
+            if let Some(matched) = apps.find_for_window(&w.info.app_id) {
+                if matched.desktop_id.eq_ignore_ascii_case(&app.desktop_id) {
+                    return true;
+                }
+            }
+            let aid = w.info.app_id.to_ascii_lowercase();
+            !aid.is_empty()
+                && (aid == did_low || aid == name_low || (!bin_low.is_empty() && aid == bin_low))
+        })
     }
 
     pub fn is_app_hidden(&self, desktop_id: &str) -> bool {
@@ -1625,6 +1712,19 @@ impl OverviewState {
                     );
                 }
             }
+            if self.app_is_running(app, apps) {
+                let rx = tx + tile_w * 0.5;
+                let ry = ty + tile_h - 6.5 * s;
+                fill_rounded_rect(
+                    pixmap,
+                    rx - 5.5 * s,
+                    ry - 1.8 * s,
+                    11.0 * s,
+                    3.6 * s,
+                    1.8 * s,
+                    theme::accent(),
+                );
+            }
             draw_icon_or_badge(
                 pixmap,
                 icons,
@@ -1742,24 +1842,32 @@ impl OverviewState {
                 self.dock.items.iter().any(|it| {
                     it.pinned && it.desktop_id.as_deref() == Some(menu.desktop_id.as_str())
                 });
-            let rows = [
-                (
-                    if is_pinned {
-                        "Открепить от панели"
-                    } else {
-                        "Закрепить в панели"
-                    },
-                    HitTarget::AppMenuPin(menu.desktop_id.clone()),
-                ),
-                (
-                    if menu.is_hidden {
-                        "Показать приложение"
-                    } else {
-                        "Скрыть приложение"
-                    },
-                    HitTarget::AppMenuToggleHide(menu.desktop_id.clone()),
-                ),
-            ];
+            let is_running = apps
+                .find_by_id(&menu.desktop_id)
+                .map(|a| self.app_is_running(a, apps))
+                .unwrap_or(false);
+            let mut rows = vec![(
+                if is_pinned {
+                    "Открепить от панели"
+                } else {
+                    "Закрепить в панели"
+                },
+                HitTarget::AppMenuPin(menu.desktop_id.clone()),
+            )];
+            if is_running {
+                rows.push((
+                    "Новое окно",
+                    HitTarget::AppMenuNewWindow(menu.desktop_id.clone()),
+                ));
+            }
+            rows.push((
+                if menu.is_hidden {
+                    "Показать приложение"
+                } else {
+                    "Скрыть приложение"
+                },
+                HitTarget::AppMenuToggleHide(menu.desktop_id.clone()),
+            ));
             let mw = 212.0 * s;
             let row_h = 34.0 * s;
             let pad_y = 6.0 * s;

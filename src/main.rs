@@ -40,6 +40,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             send_and_print(&IpcCommand::OverviewWorkspace { index })
         }
         "apps" => send_and_print(&IpcCommand::OpenApps),
+        "settings" => send_and_print(&IpcCommand::OpenSettings),
         "switcher" => {
             if args.get(1).map(String::as_str) == Some("click") {
                 return send_and_print(&IpcCommand::SwitcherClick);

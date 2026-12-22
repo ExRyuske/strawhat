@@ -15,11 +15,11 @@ use surface::{
 };
 
 use crate::apps::icons::IconCache;
-use crate::apps::{launch_app, AppRegistry};
+use crate::apps::{launch_app, AppRegistry, DesktopApp};
 use crate::compositor::{
     detect_backend, CompositorBackend, MonitorInfo, WindowInfo, WorkspaceInfo,
 };
-use crate::config::Config;
+use crate::config::{Config, SwitcherHoldMod};
 use crate::ipc::{
     bind_listener, read_command, write_response, IpcCommand, IpcResponse, WindowAction,
 };
@@ -31,6 +31,7 @@ use crate::ui::overview::{
     OverviewState, OverviewWindow, RectF,
 };
 use crate::ui::screenshot::{ScreenshotState, ScreenshotTool, ToolbarHit};
+use crate::ui::settings::{SettingsHit, SettingsState};
 use crate::ui::switcher::{SwitcherState, SwitcherWindow};
 use crate::ui::titlebar::{render_snap_preview, window_has_csd, TitlebarHit, TitlebarState};
 use crate::ui::wallpaper::WallpaperCache;
@@ -150,6 +151,9 @@ struct AppState {
     ext_caps: HashMap<u64, ExtCapJob>,
     wlr_caps: HashMap<u64, WlrCapJob>,
     next_cap_id: u64,
+    thumb_cache: HashMap<String, Pixmap>,
+    async_cap_map: HashMap<u64, String>,
+    async_cap_deadline: Option<Instant>,
 
     // Input & clipboard
     kb: KeyboardState,
@@ -184,6 +188,7 @@ struct AppState {
     dock_drag_suppressed: bool,
     external_drag_zone: Option<SnapState>,
     pending_open_apps: bool,
+    pending_open_settings: bool,
     hypr_events: Option<UnixStream>,
     hypr_event_buf: String,
     pending_snap_preview: Option<PendingSnapPreview>,
@@ -272,6 +277,9 @@ impl AppState {
             ext_caps: HashMap::new(),
             wlr_caps: HashMap::new(),
             next_cap_id: 1,
+            thumb_cache: HashMap::new(),
+            async_cap_map: HashMap::new(),
+            async_cap_deadline: None,
             kb: KeyboardState::new(),
             pointer_x: 0.0,
             pointer_y: 0.0,
@@ -305,6 +313,7 @@ impl AppState {
             dock_drag_suppressed: false,
             external_drag_zone: None,
             pending_open_apps: false,
+            pending_open_settings: false,
             hypr_events: open_hypr_socket2(),
             hypr_event_buf: String::new(),
             pending_snap_preview: None,
@@ -330,6 +339,7 @@ impl AppState {
                 OverlayViewMode::AppGrid => "apps",
             },
             ActiveMode::Switcher(_) => "switcher",
+            ActiveMode::Settings(_) => "settings",
             ActiveMode::Screenshot(_) => "screenshot",
             ActiveMode::Magnifier(_) => "magnifier",
         }
@@ -515,6 +525,7 @@ impl AppState {
     }
 
     fn close_overlay(&mut self) {
+        self.cancel_async_toplevel_captures();
         self.kb.clear_held();
         self.active_mode = ActiveMode::None;
         self.anim_start = None;
@@ -548,6 +559,7 @@ impl AppState {
             return;
         };
         let mut buf = [0u8; 4096];
+        let mut closed_ids: Vec<String> = Vec::new();
         loop {
             match stream.read(&mut buf) {
                 Ok(0) => {
@@ -560,6 +572,17 @@ impl AppState {
                     while let Some(pos) = self.hypr_event_buf.find('\n') {
                         let line = self.hypr_event_buf[..pos].to_string();
                         self.hypr_event_buf.drain(..=pos);
+                        if let Some(raw_addr) = line.strip_prefix("closewindow>>") {
+                            let addr = raw_addr.trim();
+                            if !addr.is_empty() {
+                                let norm = if addr.starts_with("0x") {
+                                    addr.to_string()
+                                } else {
+                                    format!("0x{addr}")
+                                };
+                                closed_ids.push(norm);
+                            }
+                        }
                         if line.starts_with("configreloaded>>") {
                             crate::ui::theme::invalidate_theme_cache();
                         }
@@ -575,6 +598,9 @@ impl AppState {
                     break;
                 }
             }
+        }
+        for id in closed_ids {
+            self.on_window_closed_external(&id);
         }
     }
 
@@ -670,9 +696,6 @@ impl AppState {
             return Ok(());
         }
 
-        let backdrop = self.capture_active_output(qh, eq, 350);
-        let raw_windows = self.current_windows();
-        let workspaces = self.current_workspaces(&raw_windows);
         let monitor_aspect = self
             .compositor_backend
             .monitors()
@@ -688,25 +711,78 @@ impl AppState {
             })
             .unwrap_or(16.0 / 10.0);
 
-        let snapshots = self.collect_window_snapshots(
-            mode == OverlayViewMode::Overview,
-            backdrop.as_ref(),
-            &workspaces,
-            raw_windows,
-            qh,
-            eq,
-        );
-        let overview_windows: Vec<OverviewWindow> = snapshots
-            .into_iter()
-            .map(|s| OverviewWindow {
-                info: s.info,
-                thumbnail: s.thumbnail,
-                icon_name: s.icon_name,
-                display_ws_id: s.display_ws_id,
-            })
-            .collect();
+        let raw_windows = self.current_windows();
+        let workspaces = self.current_workspaces(&raw_windows);
+        let fallback_ws_id = workspaces
+            .iter()
+            .find(|w| w.active)
+            .or_else(|| workspaces.first())
+            .map(|w| w.id.clone())
+            .unwrap_or_else(|| "1".to_string());
+        let has_async_ext = self.ext_copy_mgr.is_some() && self.ext_top_src_mgr.is_some();
+        let (overview_windows, blurred_bg, wall_center, wall_dim) = if has_async_ext {
+            let (blur, wc, wd) = self.wallpaper_cache.get_overview_assets(monitor_aspect);
+            let wins: Vec<OverviewWindow> = raw_windows
+                .into_iter()
+                .map(|win| {
+                    let thumb = win
+                        .stable_id
+                        .as_deref()
+                        .and_then(|sid| self.thumb_cache.get(sid).cloned())
+                        .or_else(|| self.thumb_cache.get(&win.id).cloned());
+                    let display_ws_id = if win.minimized {
+                        self.wm
+                            .origin_workspace(&win.id)
+                            .map(String::from)
+                            .unwrap_or_else(|| fallback_ws_id.clone())
+                    } else if !win.workspace_id.is_empty() {
+                        win.workspace_id.clone()
+                    } else {
+                        fallback_ws_id.clone()
+                    };
+                    let icon_name = self
+                        .apps
+                        .icon_name_for_window(&win.app_id)
+                        .map(String::from);
+                    OverviewWindow {
+                        info: win,
+                        thumbnail: thumb,
+                        icon_name,
+                        display_ws_id,
+                    }
+                })
+                .collect();
+            (wins, blur, wc, wd)
+        } else {
+            let backdrop = self.capture_active_output(qh, eq, 300);
+            let snapshots = self.collect_window_snapshots(
+                mode == OverlayViewMode::Overview,
+                backdrop.as_ref(),
+                &workspaces,
+                raw_windows,
+                qh,
+                eq,
+            );
+            let wins: Vec<OverviewWindow> = snapshots
+                .into_iter()
+                .map(|s| OverviewWindow {
+                    info: s.info,
+                    thumbnail: s.thumbnail,
+                    icon_name: s.icon_name,
+                    display_ws_id: s.display_ws_id,
+                })
+                .collect();
+            let (blur, wc, wd) = self.wallpaper_cache.get_overview_assets(monitor_aspect);
+            (
+                wins,
+                blur.or_else(|| {
+                    backdrop.and_then(|bg| crate::ui::draw::downscale_blur_pixmap(&bg, 14))
+                }),
+                wc,
+                wd,
+            )
+        };
 
-        let wallpaper = self.wallpaper_cache.get();
         self.hide_titlebar();
         self.hide_dock();
         self.open_overlay_surface(
@@ -716,10 +792,11 @@ impl AppState {
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
         )?;
         self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
-        let mut ov_state = OverviewState::new(
+        let mut ov_state = OverviewState::new_with_precomputed(
             mode,
-            backdrop,
-            wallpaper,
+            blurred_bg,
+            wall_center,
+            wall_dim,
             overview_windows,
             workspaces,
             monitor_aspect,
@@ -735,7 +812,168 @@ impl AppState {
         self.ws_anim_start = None;
         self.last_caret_toggle = Instant::now();
         self.needs_redraw = true;
+        if has_async_ext && mode == OverlayViewMode::Overview {
+            self.start_async_toplevel_captures(qh);
+        }
         Ok(())
+    }
+
+    fn open_settings(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        eq: &mut EventQueue<Self>,
+    ) -> Result<(), String> {
+        crate::ui::theme::refresh_system_theme(self.config.follow_system_theme);
+        self.hide_titlebar();
+        self.hide_dock();
+        self.cancel_async_toplevel_captures();
+        self.open_overlay_surface(
+            qh,
+            eq,
+            "strawhat-settings",
+            zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+        )?;
+        self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
+        self.active_mode = ActiveMode::Settings(SettingsState::new());
+        self.anim_start = Some(Instant::now());
+        self.ws_anim_start = None;
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    pub(super) fn apply_recorded_shortcut(&mut self, id: &str, binding: String) {
+        if self.config.shortcuts.set_by_id(id, binding.clone()) {
+            let save_res = self.config.save();
+            let apply_res = crate::setup::apply_and_reload_config(&self.config);
+            if let ActiveMode::Settings(st) = &mut self.active_mode {
+                st.cancel_recording();
+                match (save_res, apply_res) {
+                    (Ok(()), Ok(())) => st.set_status(format!("Сохранено: {binding}"), false),
+                    (Err(e), _) | (_, Err(e)) => st.set_status(format!("Ошибка: {e}"), true),
+                }
+            }
+            self.needs_redraw = true;
+        }
+    }
+
+    fn reset_shortcuts_to_default(&mut self) {
+        self.config.shortcuts = crate::config::ShortcutsConfig::default();
+        let save_res = self.config.save();
+        let apply_res = crate::setup::apply_and_reload_config(&self.config);
+        if let ActiveMode::Settings(st) = &mut self.active_mode {
+            st.cancel_recording();
+            match (save_res, apply_res) {
+                (Ok(()), Ok(())) => st.set_status("Сброшено по умолчанию", false),
+                (Err(e), _) | (_, Err(e)) => st.set_status(format!("Ошибка: {e}"), true),
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    fn close_selected_in_overlay(&mut self) -> Option<&'static str> {
+        match &mut self.active_mode {
+            ActiveMode::Switcher(sw) => {
+                let win = sw.selected_window()?.info.clone();
+                sw.remove_window_by_id(&win.id);
+                let empty = sw.windows.is_empty();
+                let _ = self.close_window(&win);
+                if empty {
+                    self.close_overlay();
+                } else {
+                    self.needs_redraw = true;
+                }
+                self.titlebar_dirty = true;
+                self.dock_dirty = true;
+                Some("switcher-closed")
+            }
+            ActiveMode::Overview(ov)
+                if ov.mode == OverlayViewMode::Overview && ov.search_query.trim().is_empty() =>
+            {
+                let indices = ov.windows_in_workspace(ov.selected_ws_idx);
+                if indices.is_empty() {
+                    return None;
+                }
+                let sel = ov.selected_index.min(indices.len() - 1);
+                let win = ov.windows[indices[sel]].info.clone();
+                ov.remove_window_by_id(&win.id);
+                let _ = self.close_window(&win);
+                self.needs_redraw = true;
+                self.titlebar_dirty = true;
+                self.dock_dirty = true;
+                Some("overview-closed")
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn on_window_closed_external(&mut self, id: &str) {
+        self.thumb_cache.remove(id);
+        let mut close_empty_sw = false;
+        match &mut self.active_mode {
+            ActiveMode::Switcher(sw) => {
+                if sw.remove_window_by_id(id) {
+                    if sw.windows.is_empty() {
+                        close_empty_sw = true;
+                    } else {
+                        self.needs_redraw = true;
+                    }
+                }
+            }
+            ActiveMode::Overview(ov) => {
+                let before = ov.windows.len();
+                ov.remove_window_by_id(id);
+                if ov.windows.len() != before {
+                    self.needs_redraw = true;
+                }
+            }
+            _ => {}
+        }
+        if close_empty_sw {
+            self.close_overlay();
+        }
+    }
+
+    fn activate_or_launch_app(&mut self, app: &DesktopApp, force_new: bool) {
+        if !force_new {
+            let did_low = app.desktop_id.to_ascii_lowercase();
+            let name_low = app.name.to_ascii_lowercase();
+            let bin_low = app.exec_bin.to_ascii_lowercase();
+            let all_wins = self.current_windows();
+            let mut matches: Vec<WindowInfo> = all_wins
+                .into_iter()
+                .filter(|w| {
+                    if let Some(matched) = self.apps.find_for_window(&w.app_id) {
+                        if matched.desktop_id.eq_ignore_ascii_case(&app.desktop_id) {
+                            return true;
+                        }
+                    }
+                    let aid = w.app_id.to_ascii_lowercase();
+                    !aid.is_empty()
+                        && (aid == did_low
+                            || aid == name_low
+                            || (!bin_low.is_empty() && aid == bin_low))
+                })
+                .collect();
+            if !matches.is_empty() {
+                matches.sort_by_key(|w| (w.minimized, !w.focused));
+                let win = matches.remove(0);
+                let fallback_ws = if win.minimized {
+                    self.wm
+                        .origin_workspace(&win.id)
+                        .map(String::from)
+                        .unwrap_or_else(|| "1".to_string())
+                } else if !win.workspace_id.is_empty() {
+                    win.workspace_id.clone()
+                } else {
+                    "1".to_string()
+                };
+                self.close_overlay();
+                self.pending_activate = Some((win, fallback_ws));
+                return;
+            }
+        }
+        self.close_overlay();
+        let _ = launch_app(app);
     }
 
     fn open_switcher(
@@ -758,26 +996,67 @@ impl AppState {
         if raw_windows.is_empty() {
             return Ok(());
         }
-        let backdrop = self.capture_active_output(qh, eq, 220);
         let workspaces = self.current_workspaces(&raw_windows);
-        let snapshots = self.collect_window_snapshots(
-            true,
-            backdrop.as_ref(),
-            &workspaces,
-            raw_windows,
-            qh,
-            eq,
-        );
-        let sw_windows: Vec<SwitcherWindow> = snapshots
-            .into_iter()
-            .map(|s| SwitcherWindow {
-                info: s.info,
-                thumbnail: s.thumbnail,
-                icon_name: s.icon_name,
-                display_ws_id: s.display_ws_id,
-            })
-            .collect();
+        let fallback_ws_id = workspaces
+            .iter()
+            .find(|w| w.active)
+            .or_else(|| workspaces.first())
+            .map(|w| w.id.clone())
+            .unwrap_or_else(|| "1".to_string());
+        let has_async_ext = self.ext_copy_mgr.is_some() && self.ext_top_src_mgr.is_some();
+        let sw_windows: Vec<SwitcherWindow> = if has_async_ext {
+            raw_windows
+                .into_iter()
+                .map(|win| {
+                    let thumb = win
+                        .stable_id
+                        .as_deref()
+                        .and_then(|sid| self.thumb_cache.get(sid).cloned())
+                        .or_else(|| self.thumb_cache.get(&win.id).cloned());
+                    let display_ws_id = if win.minimized {
+                        self.wm
+                            .origin_workspace(&win.id)
+                            .map(String::from)
+                            .unwrap_or_else(|| fallback_ws_id.clone())
+                    } else if !win.workspace_id.is_empty() {
+                        win.workspace_id.clone()
+                    } else {
+                        fallback_ws_id.clone()
+                    };
+                    let icon_name = self
+                        .apps
+                        .icon_name_for_window(&win.app_id)
+                        .map(String::from);
+                    SwitcherWindow {
+                        info: win,
+                        thumbnail: thumb,
+                        icon_name,
+                        display_ws_id,
+                    }
+                })
+                .collect()
+        } else {
+            let backdrop = self.capture_active_output(qh, eq, 220);
+            let snapshots = self.collect_window_snapshots(
+                true,
+                backdrop.as_ref(),
+                &workspaces,
+                raw_windows,
+                qh,
+                eq,
+            );
+            snapshots
+                .into_iter()
+                .map(|s| SwitcherWindow {
+                    info: s.info,
+                    thumbnail: s.thumbnail,
+                    icon_name: s.icon_name,
+                    display_ws_id: s.display_ws_id,
+                })
+                .collect()
+        };
 
+        let hold_mod = self.config.shortcuts.switcher_hold_mod();
         self.hide_titlebar();
         self.hide_dock();
         self.open_overlay_surface(
@@ -787,10 +1066,14 @@ impl AppState {
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
         )?;
         self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
-        self.active_mode = ActiveMode::Switcher(SwitcherState::new(sw_windows, reverse, hold));
+        self.active_mode =
+            ActiveMode::Switcher(SwitcherState::new(sw_windows, reverse, hold, hold_mod));
         self.anim_start = Some(Instant::now());
         self.ws_anim_start = None;
         self.needs_redraw = true;
+        if has_async_ext {
+            self.start_async_toplevel_captures(qh);
+        }
         Ok(())
     }
 
@@ -926,7 +1209,10 @@ impl AppState {
                     self.close_overlay();
                 }
             }
-            ActiveMode::Screenshot(_) | ActiveMode::Magnifier(_) | ActiveMode::Switcher(_) => {
+            ActiveMode::Screenshot(_)
+            | ActiveMode::Magnifier(_)
+            | ActiveMode::Switcher(_)
+            | ActiveMode::Settings(_) => {
                 self.last_super_tap = None;
                 self.close_overlay();
             }
@@ -1012,12 +1298,61 @@ impl AppState {
                     sw.step_row(false);
                     self.needs_redraw = true;
                 }
-                KeyAction::Enter | KeyAction::SuperReleased | KeyAction::SuperTap => {
+                KeyAction::SuperReleased => {
+                    if sw.hold_mod == SwitcherHoldMod::Super {
+                        self.commit_switcher();
+                    }
+                }
+                KeyAction::AltReleased => {
+                    if sw.hold_mod == SwitcherHoldMod::Alt {
+                        self.commit_switcher();
+                    }
+                }
+                KeyAction::CtrlReleased => {
+                    if sw.hold_mod == SwitcherHoldMod::Ctrl {
+                        self.commit_switcher();
+                    }
+                }
+                KeyAction::Enter | KeyAction::SuperTap => {
                     self.commit_switcher();
+                }
+                KeyAction::CloseSelected => {
+                    let _ = self.close_selected_in_overlay();
+                }
+                KeyAction::Char(s) if matches!(s.as_str(), "q" | "Q" | "й" | "Й") => {
+                    let _ = self.close_selected_in_overlay();
                 }
                 KeyAction::Escape => {
                     self.last_switcher_commit = Some(Instant::now());
                     self.close_overlay();
+                }
+                _ => {}
+            },
+            ActiveMode::Settings(st) => match action {
+                KeyAction::Escape => {
+                    if !st.cancel_recording() {
+                        self.close_overlay();
+                    } else {
+                        self.needs_redraw = true;
+                    }
+                }
+                KeyAction::Down => {
+                    let count = self.config.shortcuts.entries().len();
+                    if count > 0 {
+                        st.selected_idx = (st.selected_idx + 1).min(count - 1);
+                        self.needs_redraw = true;
+                    }
+                }
+                KeyAction::Up => {
+                    st.selected_idx = st.selected_idx.saturating_sub(1);
+                    self.needs_redraw = true;
+                }
+                KeyAction::Enter => {
+                    let entries = self.config.shortcuts.entries();
+                    if let Some((id, _, _)) = entries.get(st.selected_idx) {
+                        st.start_recording((*id).to_string());
+                        self.needs_redraw = true;
+                    }
                 }
                 _ => {}
             },
@@ -1216,8 +1551,13 @@ impl AppState {
                 KeyAction::Enter => {
                     self.activate_selected_overview_item();
                 }
+                KeyAction::CloseSelected => {
+                    let _ = self.close_selected_in_overlay();
+                }
                 KeyAction::SuperTap
                 | KeyAction::SuperReleased
+                | KeyAction::AltReleased
+                | KeyAction::CtrlReleased
                 | KeyAction::Undo
                 | KeyAction::ScreenshotRegion
                 | KeyAction::ScreenshotOcr => {}
@@ -1244,8 +1584,7 @@ impl AppState {
                 self.pending_activate = Some((target_win.info, fallback_ws));
             } else {
                 let app = app_hits[sel - win_shown].clone();
-                self.close_overlay();
-                let _ = launch_app(&app);
+                self.activate_or_launch_app(&app, false);
             }
             return;
         }
@@ -1276,8 +1615,7 @@ impl AppState {
                 }
                 let sel = ov.selected_index.min(list.len() - 1);
                 let app = list[sel].1.clone();
-                self.close_overlay();
-                let _ = launch_app(&app);
+                self.activate_or_launch_app(&app, false);
             }
         }
     }
@@ -1370,6 +1708,39 @@ impl AppState {
                     } else {
                         self.last_switcher_commit = Some(Instant::now());
                         self.close_overlay();
+                    }
+                }
+            }
+            ActiveMode::Settings(st) => {
+                if pressed {
+                    match st.hit_test(px, py) {
+                        Some(SettingsHit::Close) | Some(SettingsHit::Done) => {
+                            self.close_overlay();
+                        }
+                        Some(SettingsHit::ShortcutRow(id)) => {
+                            if let Some(pos) = self
+                                .config
+                                .shortcuts
+                                .entries()
+                                .iter()
+                                .position(|(eid, _, _)| *eid == id)
+                            {
+                                st.selected_idx = pos;
+                            }
+                            st.start_recording(id);
+                            self.needs_redraw = true;
+                        }
+                        Some(SettingsHit::ResetDefaults) => {
+                            self.reset_shortcuts_to_default();
+                        }
+                        None => {
+                            let inside = st.panel_rect.map(|r| r.contains(px, py)).unwrap_or(false);
+                            if !inside {
+                                self.close_overlay();
+                            } else if st.cancel_recording() {
+                                self.needs_redraw = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1551,7 +1922,9 @@ impl AppState {
                 let target = ov.hit_test(px, py);
                 if !matches!(
                     target,
-                    HitTarget::AppMenuPin(_) | HitTarget::AppMenuToggleHide(_)
+                    HitTarget::AppMenuPin(_)
+                        | HitTarget::AppMenuNewWindow(_)
+                        | HitTarget::AppMenuToggleHide(_)
                 ) {
                     ov.close_app_menu();
                 }
@@ -1576,6 +1949,11 @@ impl AppState {
                         ov.dock.rebuild(&self.config.pinned_apps, &wins, &self.apps);
                         self.dock_dirty = true;
                         self.needs_redraw = true;
+                    }
+                    HitTarget::AppMenuNewWindow(did) => {
+                        if let Some(app) = self.apps.find_by_id(&did).cloned() {
+                            self.activate_or_launch_app(&app, true);
+                        }
                     }
                     HitTarget::AppMenuToggleHide(did) => {
                         self.config.toggle_hidden(&did);
@@ -1614,8 +1992,7 @@ impl AppState {
                     }
                     HitTarget::AppTile(idx) => {
                         if let Some(app) = self.apps.apps().get(idx).cloned() {
-                            self.close_overlay();
-                            let _ = launch_app(&app);
+                            self.activate_or_launch_app(&app, false);
                         }
                     }
                     HitTarget::SearchWindowRow(rank) => {
@@ -1631,8 +2008,7 @@ impl AppState {
                         let (_, app_hits) = ov.search_results(&self.apps);
                         if let Some(app) = app_hits.get(rank).cloned() {
                             let owned = app.clone();
-                            self.close_overlay();
-                            let _ = launch_app(&owned);
+                            self.activate_or_launch_app(&owned, false);
                         }
                     }
                     HitTarget::SearchClear => {
@@ -1656,6 +2032,9 @@ impl AppState {
                             ov.selected_index = 0;
                             ov.scroll_y = 0.0;
                             self.needs_redraw = true;
+                        }
+                        DockHit::Settings => {
+                            self.pending_open_settings = true;
                         }
                         DockHit::MenuPin(idx) => {
                             if let Some(item) = ov.dock.items.get(idx).cloned() {
@@ -1758,6 +2137,17 @@ impl AppState {
                     sw.anim_progress = 1.0;
                 }
             }
+            ActiveMode::Settings(st) => {
+                if let Some(start) = self.anim_start {
+                    let t = (start.elapsed().as_secs_f32() * 1000.0) / 90.0;
+                    st.anim_progress = t.clamp(0.0, 1.0);
+                    if t >= 1.0 {
+                        self.anim_start = None;
+                    }
+                } else {
+                    st.anim_progress = 1.0;
+                }
+            }
             _ => {}
         }
 
@@ -1785,6 +2175,14 @@ impl AppState {
             }
             ActiveMode::Switcher(state) => {
                 state.render(&mut pixmap, ui_scale, &mut self.text, &mut self.icons);
+            }
+            ActiveMode::Settings(state) => {
+                state.render(
+                    &mut pixmap,
+                    ui_scale,
+                    &mut self.text,
+                    &self.config.shortcuts,
+                );
             }
             ActiveMode::Screenshot(state) => {
                 state.render(&mut pixmap, ui_scale, &mut self.text);
@@ -1845,6 +2243,11 @@ impl AppState {
                 IpcResponse::ok_data(json!({ "mode": self.mode_name(), "workspace_idx": index }))
             }
             IpcCommand::Window { action } => {
+                if matches!(action, WindowAction::Close) {
+                    if let Some(res) = self.close_selected_in_overlay() {
+                        return IpcResponse::ok_data(json!({ "result": res }));
+                    }
+                }
                 if matches!(action, WindowAction::SnapAtCursor) {
                     if matches!(self.active_mode, ActiveMode::Switcher(_)) {
                         self.handle_switcher_click();
@@ -1951,6 +2354,10 @@ impl AppState {
                     Err(e) => IpcResponse::err(e),
                 }
             }
+            IpcCommand::OpenSettings => match self.open_settings(qh, eq) {
+                Ok(()) => IpcResponse::ok_data(json!({ "mode": self.mode_name() })),
+                Err(e) => IpcResponse::err(e),
+            },
             IpcCommand::Switcher { reverse, hold } => {
                 match self.open_switcher(reverse, hold, qh, eq) {
                     Ok(()) => IpcResponse::ok_data(json!({ "mode": self.mode_name() })),
@@ -2204,6 +2611,11 @@ fn event_loop(
             state.pending_open_apps = false;
             let _ = state.open_overview_or_apps(OverlayViewMode::AppGrid, qh, eq);
         }
+        if state.pending_open_settings {
+            state.pending_open_settings = false;
+            let _ = state.open_settings(qh, eq);
+        }
+        state.poll_async_toplevel_captures(qh);
 
         // Apply pending Aero Snap preview surface updates from pointer drag
         if let Some(preview_cmd) = state.pending_snap_preview.take() {
@@ -2315,6 +2727,9 @@ fn event_loop(
         }
         if state.dock_anim_start.is_some() {
             bump(8);
+        }
+        if !state.async_cap_map.is_empty() {
+            bump(16);
         }
 
         let ipc_fd = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) };

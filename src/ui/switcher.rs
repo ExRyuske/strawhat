@@ -1,5 +1,6 @@
 use crate::apps::icons::IconCache;
 use crate::compositor::WindowInfo;
+use crate::config::SwitcherHoldMod;
 use crate::ui::draw::{
     downscale_to_max_dim, draw_icon_or_badge, draw_pixmap_contain_rounded,
     draw_shadow_rounded_rect, fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
@@ -23,7 +24,8 @@ pub struct SwitcherState {
     pub hit_regions: Vec<(RectF, usize)>,
     pub panel_rect: Option<RectF>,
     pub hold_mode: bool,
-    pub saw_super_held: bool,
+    pub hold_mod: SwitcherHoldMod,
+    pub saw_hold_held: bool,
     pub got_initial_mods: bool,
     pub opened_at: Instant,
     pub anim_progress: f32,
@@ -32,7 +34,12 @@ pub struct SwitcherState {
 }
 
 impl SwitcherState {
-    pub fn new(mut windows: Vec<SwitcherWindow>, reverse: bool, hold_mode: bool) -> Self {
+    pub fn new(
+        mut windows: Vec<SwitcherWindow>,
+        reverse: bool,
+        hold_mode: bool,
+        hold_mod: SwitcherHoldMod,
+    ) -> Self {
         for win in &mut windows {
             if let Some(pm) = win.thumbnail.take() {
                 win.thumbnail = Some(downscale_to_max_dim(&pm, 480, 320));
@@ -61,7 +68,8 @@ impl SwitcherState {
             hit_regions: Vec::new(),
             panel_rect: None,
             hold_mode,
-            saw_super_held: false,
+            hold_mod,
+            saw_hold_held: false,
             got_initial_mods: false,
             opened_at: Instant::now(),
             anim_progress: 0.0,
@@ -100,6 +108,22 @@ impl SwitcherState {
 
     pub fn selected_window(&self) -> Option<&SwitcherWindow> {
         self.windows.get(self.selected)
+    }
+
+    pub fn remove_window_by_id(&mut self, id: &str) -> bool {
+        let before = self.windows.len();
+        self.windows
+            .retain(|w| w.info.id != id && w.info.stable_id.as_deref() != Some(id));
+        if self.windows.len() == before {
+            return false;
+        }
+        if self.windows.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.windows.len() {
+            self.selected = self.windows.len() - 1;
+        }
+        self.hover_idx = None;
+        true
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> Option<usize> {
@@ -447,8 +471,12 @@ mod tests {
 
     #[test]
     fn switcher_mru_selection_and_wraparound() {
-        let mut sw =
-            SwitcherState::new(vec![dummy_win(0), dummy_win(1), dummy_win(2)], false, true);
+        let mut sw = SwitcherState::new(
+            vec![dummy_win(0), dummy_win(1), dummy_win(2)],
+            false,
+            true,
+            SwitcherHoldMod::Alt,
+        );
         assert_eq!(sw.selected, 1);
         sw.step(false);
         assert_eq!(sw.selected, 2);
@@ -457,14 +485,39 @@ mod tests {
         sw.step(true);
         assert_eq!(sw.selected, 2);
 
-        let sw_rev = SwitcherState::new(vec![dummy_win(0), dummy_win(1), dummy_win(2)], true, true);
+        let sw_rev = SwitcherState::new(
+            vec![dummy_win(0), dummy_win(1), dummy_win(2)],
+            true,
+            true,
+            SwitcherHoldMod::Alt,
+        );
         assert_eq!(sw_rev.selected, 2);
+    }
+
+    #[test]
+    fn switcher_remove_window_adjusts_selection() {
+        let mut sw = SwitcherState::new(
+            vec![dummy_win(0), dummy_win(1), dummy_win(2)],
+            false,
+            true,
+            SwitcherHoldMod::Alt,
+        );
+        sw.selected = 2;
+        assert!(sw.remove_window_by_id("0x2"));
+        assert_eq!(sw.windows.len(), 2);
+        assert_eq!(sw.selected, 1);
+        assert!(!sw.remove_window_by_id("0x999"));
+        assert!(sw.remove_window_by_id("0x0"));
+        assert_eq!(sw.selected, 0);
+        assert!(sw.remove_window_by_id("0x1"));
+        assert!(sw.windows.is_empty());
+        assert_eq!(sw.selected, 0);
     }
 
     #[test]
     fn switcher_wraps_many_windows_into_multiple_rows() {
         let wins: Vec<SwitcherWindow> = (0..10).map(dummy_win).collect();
-        let mut sw = SwitcherState::new(wins, false, true);
+        let mut sw = SwitcherState::new(wins, false, true, SwitcherHoldMod::Alt);
         sw.anim_progress = 1.0;
         let mut canvas = Pixmap::new(1280, 800).unwrap();
         let mut text = TextRenderer::new();
@@ -494,7 +547,7 @@ mod tests {
                 w
             })
             .collect();
-        let mut sw = SwitcherState::new(wins, false, true);
+        let mut sw = SwitcherState::new(wins, false, true, SwitcherHoldMod::Alt);
         let mut canvas = Pixmap::new(3440, 1440).unwrap();
         let mut text = TextRenderer::new();
         let mut icons = IconCache::new();

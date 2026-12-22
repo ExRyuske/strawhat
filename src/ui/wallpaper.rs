@@ -1,4 +1,5 @@
 use crate::config::{expand_tilde, home_dir};
+use crate::ui::draw::{crop_and_tint_wallpaper, downscale_blur_pixmap};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,10 @@ pub struct WallpaperCache {
     cached_path: Option<PathBuf>,
     cached_mtime: Option<SystemTime>,
     cached_pixmap: Option<Pixmap>,
+    cached_aspect_milli: u32,
+    cached_center: Option<Pixmap>,
+    cached_dim: Option<Pixmap>,
+    cached_blur: Option<Pixmap>,
     configured_path: Option<PathBuf>,
 }
 
@@ -18,6 +23,10 @@ impl WallpaperCache {
             cached_path: None,
             cached_mtime: None,
             cached_pixmap: None,
+            cached_aspect_milli: 0,
+            cached_center: None,
+            cached_dim: None,
+            cached_blur: None,
             configured_path,
         }
     }
@@ -32,7 +41,47 @@ impl WallpaperCache {
         self.cached_path = Some(path);
         self.cached_mtime = mtime;
         self.cached_pixmap = pm.clone();
+        self.cached_aspect_milli = 0;
+        self.cached_center = None;
+        self.cached_dim = None;
+        self.cached_blur = None;
         pm
+    }
+
+    pub fn get_overview_assets(
+        &mut self,
+        aspect: f32,
+    ) -> (Option<Pixmap>, Option<Pixmap>, Option<Pixmap>) {
+        let Some(base) = self.get() else {
+            return (None, None, None);
+        };
+        let ar = aspect.clamp(1.1, 2.6);
+        let milli = (ar * 1000.0).round() as u32;
+        if self.cached_aspect_milli != milli || self.cached_center.is_none() {
+            self.cached_center = Some(crop_and_tint_wallpaper(
+                &base,
+                ar,
+                1024,
+                512,
+                (14, 16, 22, 58),
+            ));
+            self.cached_dim = Some(crop_and_tint_wallpaper(
+                &base,
+                ar,
+                1024,
+                512,
+                (14, 16, 22, 118),
+            ));
+            if self.cached_blur.is_none() {
+                self.cached_blur = downscale_blur_pixmap(&base, 14).or(Some(base));
+            }
+            self.cached_aspect_milli = milli;
+        }
+        (
+            self.cached_blur.clone(),
+            self.cached_center.clone(),
+            self.cached_dim.clone(),
+        )
     }
 
     fn resolve_wallpaper_path(&self) -> Option<PathBuf> {
