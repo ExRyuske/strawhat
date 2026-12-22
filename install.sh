@@ -542,11 +542,18 @@ inc_repl = """#include "globals.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <cctype>
+#include <unordered_map>
+#include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/supplementary/DragController.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
+#ifndef NO_XWAYLAND
+#include <hyprland/src/xwayland/XWayland.hpp>
+#endif
 
 static bool isStrawhatCsdWindow(PHLWINDOW window) {
     if (!window)
@@ -626,7 +633,96 @@ static void sendStrawhatIpc(const std::string& msg) {
         (void)write(fd, msg.data(), msg.size());
     }
     close(fd);
-}"""
+}
+
+static std::unordered_map<uintptr_t, CHyprSignalListener> g_strawhatMinListeners;
+
+static void sendStrawhatMinimizeWindow(PHLWINDOW w) {
+    if (!w || !w->backend().isMapped())
+        return;
+    const auto addr = std::format("0x{:x}", (uintptr_t)w.get());
+    sendStrawhatIpc("{\\"cmd\\":\\"window\\",\\"action\\":{\\"type\\":\\"minimize-id\\",\\"id\\":\\"" + addr + "\\"}}\\n");
+}
+
+static void attachStrawhatMinimizeListener(PHLWINDOW window) {
+    if (!window)
+        return;
+    const uintptr_t key = (uintptr_t)window.get();
+    if (g_strawhatMinListeners.contains(key))
+        return;
+    PHLWINDOWREF weak = window;
+    g_strawhatMinListeners.emplace(
+        key,
+        window->backend().m_events.stateRequest.listen([weak](const Desktop::View::SBackendStateRequest& req) {
+            if (!req.minimized.value_or(false))
+                return;
+            if (auto w = weak.lock())
+                sendStrawhatMinimizeWindow(w);
+        }));
+}
+
+#ifndef NO_XWAYLAND
+static CFunctionHook* g_strawhatXwmHook = nullptr;
+using origStrawhatXwmClientMsg = void (*)(void*, xcb_client_message_event_t*);
+
+static PHLWINDOW findStrawhatX11Window(uint32_t xid) {
+    if (xid == 0)
+        return nullptr;
+    for (auto& w : Desktop::windowState()->windows()) {
+        if (!w || !w->backend().isMapped())
+            continue;
+        const auto cid = w->backend().clientID();
+        if (cid.type == Desktop::View::eBackendType::WINDOW_BACKEND_X11 && cid.id == xid)
+            return w;
+    }
+    return nullptr;
+}
+
+static void hkStrawhatXwmClientMessage(void* thisptr, xcb_client_message_event_t* e) {
+    if (e) {
+        const auto moveAtom = HYPRATOMS["_NET_WM_MOVERESIZE"];
+        if (moveAtom && e->type == moveAtom) {
+            const uint32_t dir = e->data.data32[2];
+            if (dir == 11) {
+                if (g_layoutManager)
+                    g_layoutManager->endDragTarget();
+                return;
+            }
+            auto w = findStrawhatX11Window(e->window);
+            if (!w)
+                w = Desktop::focusState()->window();
+            if (w && w->backend().isMapped() && g_layoutManager && w->layoutTarget()) {
+                Desktop::focusState()->fullWindowFocus(w, Desktop::FOCUS_REASON_CLICK);
+                if (dir == 8) {
+                    g_layoutManager->beginDragTarget(w->layoutTarget(), MBIND_MOVE, std::nullopt, false);
+                    return;
+                }
+                if (dir <= 7) {
+                    static const Layout::eRectCorner kCorners[8] = {
+                        Layout::CORNER_TOPLEFT,
+                        Layout::CORNER_TOP,
+                        Layout::CORNER_TOPRIGHT,
+                        Layout::CORNER_RIGHT,
+                        Layout::CORNER_BOTTOMRIGHT,
+                        Layout::CORNER_BOTTOM,
+                        Layout::CORNER_BOTTOMLEFT,
+                        Layout::CORNER_LEFT,
+                    };
+                    g_layoutManager->beginDragTarget(w->layoutTarget(), MBIND_RESIZE, kCorners[dir], false);
+                    return;
+                }
+            }
+        }
+        const auto chgAtom = HYPRATOMS["WM_CHANGE_STATE"];
+        if (chgAtom && e->type == chgAtom && e->data.data32[0] == 3) {
+            if (auto w = findStrawhatX11Window(e->window))
+                sendStrawhatMinimizeWindow(w);
+        }
+    }
+    if (g_strawhatXwmHook && g_strawhatXwmHook->m_original)
+        ((origStrawhatXwmClientMsg)g_strawhatXwmHook->m_original)(thisptr, e);
+}
+#endif"""
 
 init_anchor = 'static auto P5 = Event::bus()->m_events.config.reloaded.listen([&] { onConfigReloaded(); });'
 init_repl = """static auto P5 = Event::bus()->m_events.config.reloaded.listen([&] { onConfigReloaded(); });
@@ -653,20 +749,58 @@ init_repl = """static auto P5 = Event::bus()->m_events.config.reloaded.listen([&
             g_strawhatDragActive = false;
             sendStrawhatIpc("{\\"cmd\\":\\"drag_end\\"}\\n");
         });
-    }"""
+    }
+    static CHyprSignalListener s_destroyMinListener;
+    s_destroyMinListener = Event::bus()->m_events.window.destroy.listen([](PHLWINDOWREF w) {
+        if (auto p = w.lock())
+            g_strawhatMinListeners.erase((uintptr_t)p.get());
+    });
+    for (auto& w : Desktop::windowState()->windows()) {
+        if (w && w->backend().isMapped())
+            attachStrawhatMinimizeListener(w);
+    }
+#ifndef NO_XWAYLAND
+    {
+        auto matches = HyprlandAPI::findFunctionsByName(PHANDLE, "handleClientMessage");
+        for (const auto& m : matches) {
+            if (m.demangled.find("CXWM::handleClientMessage") != std::string::npos) {
+                g_strawhatXwmHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkStrawhatXwmClientMessage);
+                if (g_strawhatXwmHook)
+                    g_strawhatXwmHook->hook();
+                break;
+            }
+        }
+    }
+#endif"""
 
 newwin_anchor = """static void onNewWindow(PHLWINDOW window) {
     if (true) {"""
 newwin_repl = """static void onNewWindow(PHLWINDOW window) {
-    if (!window || isStrawhatCsdWindow(window))
+    if (!window)
+        return;
+    attachStrawhatMinimizeListener(window);
+    if (isStrawhatCsdWindow(window))
         return;
     if (true) {"""
 
+exit_anchor = '    Desktop::Rule::windowEffects()->unregisterEffect(g_pGlobalState->nobarRuleIdx);\n}'
+exit_repl = """    Desktop::Rule::windowEffects()->unregisterEffect(g_pGlobalState->nobarRuleIdx);
+    g_strawhatMinListeners.clear();
+#ifndef NO_XWAYLAND
+    if (g_strawhatXwmHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatXwmHook);
+        g_strawhatXwmHook = nullptr;
+    }
+#endif
+}"""
+
 if inc_anchor in main and init_anchor in main:
     main = main.replace(inc_anchor, inc_repl, 1).replace(init_anchor, init_repl, 1)
+    if exit_anchor in main:
+        main = main.replace(exit_anchor, exit_repl, 1)
     if newwin_anchor in main:
         main = main.replace(newwin_anchor, newwin_repl, 1)
-        print("    Патч автопропуска CSD-окон (включая Brave/Chromium/Electron/GTK) применён.")
+        print("    Патч автопропуска CSD-окон, минимизации CSD и XWayland move/resize применён.")
     else:
         print("    [!] Якорь onNewWindow не найден; патч CSD пропущен.")
     open(main_path, "w", encoding="utf-8").write(main)

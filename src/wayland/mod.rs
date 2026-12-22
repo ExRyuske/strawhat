@@ -3,18 +3,32 @@ pub mod clipboard;
 pub mod keyboard;
 pub mod shm;
 
+mod capture_ctrl;
+mod dispatch;
+mod dock_ctrl;
+mod surface;
+
+use surface::{
+    ActiveMode, CallbackKind, ExtCapJob, ExtToplevelEntry, ExtWorkspaceEntry, FracScaleTarget,
+    LayerSurfaceBuf, MagnifierState, OutputEntry, PendingClipSource, PointerSurface, TitlebarDrag,
+    WlrCapJob, WlrToplevelEntry,
+};
+
 use crate::apps::icons::IconCache;
 use crate::apps::{launch_app, AppRegistry};
 use crate::compositor::{
     detect_backend, CompositorBackend, MonitorInfo, WindowInfo, WorkspaceInfo,
 };
 use crate::config::Config;
-use crate::ipc::{bind_listener, read_command, write_response, IpcCommand, IpcResponse};
+use crate::ipc::{
+    bind_listener, read_command, write_response, IpcCommand, IpcResponse, WindowAction,
+};
 use crate::ocr::{notify_ocr, run_ocr};
 use crate::ui::dock::{DockHit, DockItem, DockState};
 use crate::ui::draw::{fill_rect, TextRenderer};
 use crate::ui::overview::{
-    ease_out_cubic, DraggedWindow, HitTarget, OverlayViewMode, OverviewState, OverviewWindow, RectF,
+    ease_out_cubic, ease_out_quart, ease_out_quint, DraggedWindow, HitTarget, OverlayViewMode,
+    OverviewState, OverviewWindow, RectF,
 };
 use crate::ui::screenshot::{ScreenshotState, ScreenshotTool, ToolbarHit};
 use crate::ui::switcher::{SwitcherState, SwitcherWindow};
@@ -85,244 +99,6 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CallbackKind {
-    OverlayFrame,
-    DockFrame,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FracScaleTarget {
-    Overlay,
-    Dock,
-    Titlebar,
-}
-
-struct OutputEntry {
-    output: wl_output::WlOutput,
-    name: String,
-    scale: i32,
-    width: i32,
-    height: i32,
-    x: i32,
-    y: i32,
-}
-
-struct ExtToplevelEntry {
-    handle: ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
-    identifier: String,
-    title: String,
-    app_id: String,
-    closed: bool,
-}
-
-struct WlrToplevelEntry {
-    handle: zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
-    title: String,
-    app_id: String,
-    activated: bool,
-    closed: bool,
-}
-
-struct ExtWorkspaceEntry {
-    handle: ext_workspace_handle_v1::ExtWorkspaceHandleV1,
-    id: String,
-    name: String,
-    active: bool,
-    removed: bool,
-}
-
-struct ExtCapJob {
-    _source: ext_image_capture_source_v1::ExtImageCaptureSourceV1,
-    session: ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
-    frame: Option<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1>,
-    width: u32,
-    height: u32,
-    formats: Vec<wl_shm::Format>,
-    shm_buf: Option<ShmBuffer>,
-    transform: wl_output::Transform,
-    done_meta: bool,
-    ready: bool,
-    failed: bool,
-    stopped: bool,
-}
-
-struct WlrCapJob {
-    frame: zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: Option<wl_shm::Format>,
-    y_invert: bool,
-    buffer_done: bool,
-    shm_buf: Option<ShmBuffer>,
-    ready: bool,
-    failed: bool,
-}
-
-struct OverlaySurface {
-    surface: wl_surface::WlSurface,
-    layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
-    viewport: Option<wp_viewport::WpViewport>,
-    frac_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
-    buffers: DoubleBuffer,
-    scratch: Option<Pixmap>,
-    logical_w: u32,
-    logical_h: u32,
-    scale_num: f32, // 1.0, 1.25, 1.5, 2.0 ...
-    configured: bool,
-    closed_by_compositor: bool,
-    frame_pending: bool,
-    last_commit: Instant,
-}
-
-impl OverlaySurface {
-    fn physical_size(&self) -> (u32, u32) {
-        let pw = ((self.logical_w as f32) * self.scale_num).round().max(1.0) as u32;
-        let ph = ((self.logical_h as f32) * self.scale_num).round().max(1.0) as u32;
-        (pw, ph)
-    }
-
-    fn destroy(mut self) {
-        self.buffers.clear();
-        if let Some(fs) = self.frac_scale.take() {
-            fs.destroy();
-        }
-        if let Some(vp) = self.viewport.take() {
-            vp.destroy();
-        }
-        self.layer.destroy();
-        self.surface.destroy();
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PointerSurface {
-    None,
-    Overlay,
-    Titlebar,
-    Dock,
-}
-
-struct TitlebarSurface {
-    surface: wl_surface::WlSurface,
-    layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
-    viewport: Option<wp_viewport::WpViewport>,
-    frac_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
-    buffers: DoubleBuffer,
-    scratch: Option<Pixmap>,
-    logical_w: u32,
-    logical_h: u32,
-    scale_num: f32,
-    configured: bool,
-    closed_by_compositor: bool,
-}
-
-impl TitlebarSurface {
-    fn physical_size(&self) -> (u32, u32) {
-        let pw = ((self.logical_w as f32) * self.scale_num).round().max(1.0) as u32;
-        let ph = ((self.logical_h as f32) * self.scale_num).round().max(1.0) as u32;
-        (pw, ph)
-    }
-
-    fn destroy(mut self) {
-        self.buffers.clear();
-        if let Some(fs) = self.frac_scale.take() {
-            fs.destroy();
-        }
-        if let Some(vp) = self.viewport.take() {
-            vp.destroy();
-        }
-        self.layer.destroy();
-        self.surface.destroy();
-    }
-}
-
-struct SnapPreviewSurface {
-    surface: wl_surface::WlSurface,
-    layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
-    buffers: DoubleBuffer,
-    logical_w: u32,
-    logical_h: u32,
-    configured: bool,
-}
-
-impl SnapPreviewSurface {
-    fn destroy(mut self) {
-        self.buffers.clear();
-        self.layer.destroy();
-        self.surface.destroy();
-    }
-}
-
-struct DockSurface {
-    surface: wl_surface::WlSurface,
-    layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
-    viewport: Option<wp_viewport::WpViewport>,
-    frac_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
-    buffers: DoubleBuffer,
-    scratch: Option<Pixmap>,
-    logical_w: u32,
-    logical_h: u32,
-    scale_num: f32,
-    configured: bool,
-    closed_by_compositor: bool,
-    frame_pending: bool,
-}
-
-impl DockSurface {
-    fn physical_size(&self) -> (u32, u32) {
-        let pw = ((self.logical_w as f32) * self.scale_num).round().max(1.0) as u32;
-        let ph = ((self.logical_h as f32) * self.scale_num).round().max(1.0) as u32;
-        (pw, ph)
-    }
-
-    fn destroy(mut self) {
-        self.buffers.clear();
-        if let Some(fs) = self.frac_scale.take() {
-            fs.destroy();
-        }
-        if let Some(vp) = self.viewport.take() {
-            vp.destroy();
-        }
-        self.layer.destroy();
-        self.surface.destroy();
-    }
-}
-
-struct TitlebarDrag {
-    window: WindowInfo,
-    grab_dx: i32,
-    grab_dy: i32,
-    start_gx: i32,
-    start_gy: i32,
-    dragging: bool,
-    torn_off: bool,
-    last_move: Instant,
-    snap_zone: Option<SnapState>,
-}
-
-struct MagnifierState {
-    frozen: Pixmap,
-    factor: f64,
-    pointer_x: f32,
-    pointer_y: f32,
-}
-
-#[allow(clippy::large_enum_variant)]
-enum ActiveMode {
-    None,
-    Overview(OverviewState),
-    Switcher(SwitcherState),
-    Screenshot(ScreenshotState),
-    Magnifier(MagnifierState),
-}
-
-struct PendingClipSource {
-    ext: Option<ext_data_control_source_v1::ExtDataControlSourceV1>,
-    wlr: Option<zwlr_data_control_source_v1::ZwlrDataControlSourceV1>,
-}
-
 type WorkArea = (i32, i32, i32, i32);
 type PendingSnapPreview = Option<(SnapState, WorkArea)>;
 
@@ -385,16 +161,16 @@ struct AppState {
     clip_source: PendingClipSource,
 
     // Active overlay & animation state
-    overlay: Option<OverlaySurface>,
+    overlay: Option<LayerSurfaceBuf>,
     active_mode: ActiveMode,
     pointer_surface: PointerSurface,
-    titlebar_surf: Option<TitlebarSurface>,
+    titlebar_surf: Option<LayerSurfaceBuf>,
     titlebar_state: Option<TitlebarState>,
     titlebar_dirty: bool,
     titlebar_drag: Option<TitlebarDrag>,
     csd_cache: HashMap<i32, bool>,
-    snap_preview: Option<SnapPreviewSurface>,
-    dock_surf: Option<DockSurface>,
+    snap_preview: Option<LayerSurfaceBuf>,
+    dock_surf: Option<LayerSurfaceBuf>,
     dock_state: DockState,
     dock_dirty: bool,
     dock_cycle_idx: HashMap<String, usize>,
@@ -752,120 +528,6 @@ impl AppState {
         self.dock_dirty = true;
     }
 
-    fn hide_dock(&mut self) {
-        self.dock_state.close_context_menu();
-        self.dock_hovered = false;
-        self.dock_hide_at = None;
-        self.dock_anim_start = None;
-        self.dock_needs_render = false;
-        if let Some(d) = self.dock_surf.take() {
-            d.destroy();
-        }
-        if self.pointer_surface == PointerSurface::Dock {
-            self.pointer_surface = PointerSurface::None;
-        }
-    }
-
-    fn dock_start_anim(&mut self, target: f32) {
-        let target = target.clamp(0.0, 1.0);
-        if (self.dock_target - target).abs() < 1e-4 {
-            return;
-        }
-        self.dock_anim_from = self.dock_progress;
-        self.dock_target = target;
-        self.dock_anim_start = Some(Instant::now());
-        self.dock_needs_render = true;
-    }
-
-    fn dock_reveal(&mut self, qh: &QueueHandle<Self>) {
-        if !self.config.dock_autohide || self.dock_drag_suppressed {
-            return;
-        }
-        self.dock_hide_at = None;
-        let was_hidden = self.dock_progress <= 0.001 && self.dock_target < 0.5;
-        if self.dock_target < 0.5 || (self.dock_progress < 0.999 && self.dock_anim_start.is_none())
-        {
-            self.dock_start_anim(1.0);
-            if was_hidden {
-                self.render_dock(qh);
-            }
-        }
-    }
-
-    fn dock_schedule_hide(&mut self) {
-        if !self.config.dock_autohide || self.dock_hovered || self.dock_state.drag.is_some() {
-            return;
-        }
-        let delay_ms = if self.dock_state.context_menu.is_some() {
-            450
-        } else {
-            260
-        };
-        self.dock_hide_at = Some(Instant::now() + Duration::from_millis(delay_ms));
-    }
-
-    fn effective_output_scale(&self, out_idx: Option<usize>) -> f32 {
-        if let Some(ov_scale) = self.config.ui_scale {
-            if ov_scale.is_finite() && ov_scale > 0.0 {
-                return ov_scale.clamp(0.75, 3.0);
-            }
-        }
-        let mons = self.compositor_backend.monitors();
-        if let Some(idx) = out_idx {
-            let name = &self.outputs[idx].name;
-            if let Some(m) = mons.iter().find(|m| !name.is_empty() && m.name == *name) {
-                if m.scale.is_finite() && m.scale > 0.0 {
-                    return (m.scale as f32).clamp(1.0, 4.0);
-                }
-            }
-            return self.outputs[idx].scale.max(1) as f32;
-        }
-        if let Some(m) = mons.iter().find(|m| m.focused).or_else(|| mons.first()) {
-            if m.scale.is_finite() && m.scale > 0.0 {
-                return (m.scale as f32).clamp(1.0, 4.0);
-            }
-        }
-        1.0
-    }
-
-    fn commit_dock_reorder(
-        &mut self,
-        items: &[DockItem],
-        from_idx: usize,
-        to_idx: usize,
-        pinned_count: usize,
-    ) {
-        if from_idx == to_idx || from_idx >= items.len() {
-            return;
-        }
-        let dragged = &items[from_idx];
-        let pin_key = dragged
-            .desktop_id
-            .clone()
-            .unwrap_or_else(|| dragged.key.clone());
-        if from_idx < pinned_count {
-            let target = to_idx.min(pinned_count.saturating_sub(1));
-            self.config.move_or_insert_pinned(&pin_key, target);
-        } else if to_idx < pinned_count {
-            self.config
-                .move_or_insert_pinned(&pin_key, to_idx.min(pinned_count));
-        } else {
-            let mut order: Vec<String> = items
-                .iter()
-                .skip(pinned_count)
-                .map(|it| it.key.clone())
-                .collect();
-            let rel_from = from_idx - pinned_count;
-            let rel_to = (to_idx - pinned_count).min(order.len().saturating_sub(1));
-            let moved = order.remove(rel_from);
-            order.insert(rel_to, moved);
-            self.dock_state.unpinned_order = order.clone();
-            if let ActiveMode::Overview(ov) = &mut self.active_mode {
-                ov.dock.unpinned_order = order;
-            }
-        }
-    }
-
     fn has_fullscreen_on_active_ws(&self) -> bool {
         let wins = self.current_windows();
         let workspaces = self.current_workspaces(&wins);
@@ -879,682 +541,6 @@ impl AppState {
                 && !w.minimized
                 && (active_ws_ids.is_empty() || active_ws_ids.contains(&w.workspace_id))
         })
-    }
-
-    fn sync_dock(&mut self, qh: &QueueHandle<Self>, eq: &mut EventQueue<Self>) {
-        if !self.config.dock_enabled
-            || !matches!(self.active_mode, ActiveMode::None)
-            || self.has_fullscreen_on_active_ws()
-        {
-            self.hide_dock();
-            return;
-        }
-        let (Some(compositor), Some(layer_shell)) =
-            (self.compositor.clone(), self.layer_shell.clone())
-        else {
-            return;
-        };
-        if crate::ui::theme::refresh_system_theme(self.config.follow_system_theme) {
-            self.dock_needs_render = true;
-        }
-        let wins = self.current_windows();
-        self.dock_state
-            .rebuild(&self.config.pinned_apps, &wins, &self.apps);
-
-        let out_idx = self.active_output_index();
-        let initial_scale = self.effective_output_scale(out_idx);
-        let cur_scale = self
-            .dock_surf
-            .as_ref()
-            .map(|d| d.scale_num)
-            .unwrap_or(initial_scale);
-        let output_logical_w = out_idx
-            .map(|i| {
-                ((self.outputs[i].width as f32) / cur_scale)
-                    .round()
-                    .max(320.0) as u32
-            })
-            .unwrap_or(1280);
-        let pill_w_logical = self.dock_state.compute_pill_width(1.0);
-        let target_w = ((pill_w_logical + 220.0).ceil() as u32)
-            .min(output_logical_w)
-            .max(320);
-        let target_h = 176u32;
-
-        let needs_create = self
-            .dock_surf
-            .as_ref()
-            .map(|d| d.closed_by_compositor)
-            .unwrap_or(true);
-        if needs_create {
-            if let Some(old) = self.dock_surf.take() {
-                old.destroy();
-            }
-            let wl_out = out_idx.map(|i| self.outputs[i].output.clone());
-            let surface = compositor.create_surface(qh, ());
-            let viewport = self
-                .viewporter
-                .as_ref()
-                .map(|vp| vp.get_viewport(&surface, qh, ()));
-            let frac_scale = self
-                .frac_scale_mgr
-                .as_ref()
-                .map(|fm| fm.get_fractional_scale(&surface, qh, FracScaleTarget::Dock));
-            let layer = layer_shell.get_layer_surface(
-                &surface,
-                wl_out.as_ref(),
-                zwlr_layer_shell_v1::Layer::Top,
-                "strawhat-dock".to_string(),
-                qh,
-                (),
-            );
-            use zwlr_layer_surface_v1::Anchor;
-            layer.set_anchor(Anchor::Bottom);
-            layer.set_exclusive_zone(if self.config.dock_autohide { 0 } else { 62 });
-            layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
-            layer.set_size(target_w, target_h);
-            surface.commit();
-            if self.config.dock_autohide {
-                self.dock_progress = 0.0;
-                self.dock_anim_from = 0.0;
-                self.dock_target = 0.0;
-                self.dock_anim_start = None;
-                self.dock_hide_at = None;
-                self.dock_hovered = false;
-            }
-            self.dock_surf = Some(DockSurface {
-                surface,
-                layer,
-                viewport,
-                frac_scale,
-                buffers: DoubleBuffer::new(),
-                scratch: None,
-                logical_w: target_w,
-                logical_h: target_h,
-                scale_num: initial_scale,
-                configured: false,
-                closed_by_compositor: false,
-                frame_pending: false,
-            });
-            let deadline = Instant::now() + Duration::from_millis(120);
-            while Instant::now() < deadline {
-                let _ = eq.roundtrip(self);
-                if self
-                    .dock_surf
-                    .as_ref()
-                    .map(|d| d.configured)
-                    .unwrap_or(true)
-                {
-                    break;
-                }
-            }
-        } else if let Some(d) = self.dock_surf.as_mut() {
-            if d.logical_w != target_w || d.logical_h != target_h {
-                d.logical_w = target_w;
-                d.logical_h = target_h;
-                d.layer.set_size(target_w, target_h);
-            }
-        }
-        self.render_dock(qh);
-    }
-
-    fn render_dock(&mut self, qh: &QueueHandle<Self>) {
-        self.dock_needs_render = false;
-        let (Some(shm), Some(compositor)) = (self.shm.clone(), self.compositor.clone()) else {
-            return;
-        };
-        let Some(d) = self.dock_surf.as_mut() else {
-            return;
-        };
-        if d.closed_by_compositor {
-            return;
-        }
-        let scale = d.scale_num.max(1.0);
-        let (lw, lh) = (d.logical_w.max(1), d.logical_h.max(1));
-        let (pw, ph) = d.physical_size();
-        let reuse = d
-            .scratch
-            .as_ref()
-            .map(|p| p.width() == pw && p.height() == ph)
-            .unwrap_or(false);
-        if !reuse {
-            d.scratch = Pixmap::new(pw, ph);
-        }
-        let Some(mut pixmap) = d.scratch.take() else {
-            return;
-        };
-        pixmap.fill(Color::TRANSPARENT);
-
-        let progress = if self.config.dock_autohide {
-            self.dock_progress.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let pill_w_phys = self
-            .dock_state
-            .compute_pill_width(scale)
-            .min((pw as f32 - 16.0 * scale).max(80.0));
-        let pill_w_log = pill_w_phys / scale;
-        let pill_x_log = ((lw as f32 - pill_w_log) * 0.5).max(8.0);
-
-        let region = compositor.create_region(qh, ());
-        if progress <= 0.001 {
-            if self.dock_target > 0.5 {
-                let land_h = 66i32.min(lh as i32);
-                region.add(
-                    pill_x_log.floor() as i32,
-                    (lh as i32 - land_h).max(0),
-                    pill_w_log.ceil().max(1.0) as i32,
-                    land_h,
-                );
-            } else if !self.dock_drag_suppressed {
-                let tw = pill_w_log.max(220.0).min(lw as f32);
-                let tx = ((lw as f32 - tw) * 0.5).max(0.0);
-                let th = 2i32.min(lh as i32);
-                region.add(
-                    tx.floor() as i32,
-                    (lh as i32 - th).max(0),
-                    tw.ceil().max(1.0) as i32,
-                    th,
-                );
-            }
-        } else {
-            if progress >= 0.999 {
-                self.dock_state
-                    .render(&mut pixmap, scale, &mut self.text, &mut self.icons, false);
-            } else if let Some(mut tmp) = Pixmap::new(pw, ph) {
-                tmp.fill(Color::TRANSPARENT);
-                self.dock_state
-                    .render(&mut tmp, scale, &mut self.text, &mut self.icons, false);
-                let dy = (1.0 - progress) * 68.0 * scale;
-                let paint = PixmapPaint {
-                    opacity: progress,
-                    ..PixmapPaint::default()
-                };
-                pixmap.draw_pixmap(
-                    0,
-                    0,
-                    tmp.as_ref(),
-                    &paint,
-                    Transform::from_translate(0.0, dy),
-                    None,
-                );
-            }
-            if !self.config.dock_autohide || self.dock_target > 0.5 {
-                for rect in self.dock_state.desktop_input_rects(ph as f32) {
-                    region.add(
-                        (rect.x / scale).floor() as i32,
-                        (rect.y / scale).floor() as i32,
-                        (rect.w / scale).ceil().max(1.0) as i32,
-                        (rect.h / scale).ceil().max(1.0) as i32,
-                    );
-                }
-            } else if !self.dock_drag_suppressed {
-                let tw = pill_w_log.max(220.0).min(lw as f32);
-                let tx = ((lw as f32 - tw) * 0.5).max(0.0);
-                let th = 2i32.min(lh as i32);
-                region.add(
-                    tx.floor() as i32,
-                    (lh as i32 - th).max(0),
-                    tw.ceil().max(1.0) as i32,
-                    th,
-                );
-            }
-        }
-
-        d.surface.set_input_region(Some(&region));
-        region.destroy();
-
-        if let Some(vp) = &d.viewport {
-            vp.set_destination(lw as i32, lh as i32);
-        } else {
-            d.surface.set_buffer_scale(scale.round().max(1.0) as i32);
-        }
-
-        if self.dock_anim_start.is_some() && !d.frame_pending {
-            d.surface.frame(qh, CallbackKind::DockFrame);
-            d.frame_pending = true;
-        }
-
-        if let Ok((_, buf)) = d.buffers.acquire_with(&shm, qh, pw, ph, BufferSlot::Dock) {
-            buf.write_pixmap_argb8888(&pixmap);
-            d.surface.attach(Some(&buf.buffer), 0, 0);
-            d.surface.damage_buffer(0, 0, pw as i32, ph as i32);
-            d.surface.commit();
-        }
-        d.scratch = Some(pixmap);
-    }
-
-    fn handle_dock_motion(&mut self, sx: f32, sy: f32, qh: &QueueHandle<Self>) {
-        let scale = self
-            .dock_surf
-            .as_ref()
-            .map(|d| d.scale_num.max(1.0))
-            .unwrap_or(1.0);
-        let px = sx * scale;
-        let py = sy * scale;
-        if self.dock_state.drag.is_some() {
-            let changed = self.dock_state.update_drag(px, scale);
-            let shape = if self
-                .dock_state
-                .drag
-                .as_ref()
-                .map(|d| d.active)
-                .unwrap_or(false)
-            {
-                wp_cursor_shape_device_v1::Shape::Grabbing
-            } else {
-                wp_cursor_shape_device_v1::Shape::Pointer
-            };
-            self.set_cursor_shape(shape);
-            if changed {
-                self.render_dock(qh);
-            }
-            return;
-        }
-        let hit = self.dock_state.hit_test(px, py);
-        let shape = if hit.is_some() {
-            wp_cursor_shape_device_v1::Shape::Pointer
-        } else {
-            wp_cursor_shape_device_v1::Shape::Default
-        };
-        self.set_cursor_shape(shape);
-        if self.dock_state.set_hover(hit) {
-            self.render_dock(qh);
-        }
-    }
-
-    fn launch_desktop_id(&self, desktop_id: &str) {
-        if let Some(app) = self.apps.find_by_id(desktop_id) {
-            let _ = launch_app(app);
-        }
-    }
-
-    fn activate_dock_item(
-        &mut self,
-        key: &str,
-        desktop_id: Option<&str>,
-        window_ids: &[String],
-        minimize_if_single_focused: bool,
-    ) {
-        if window_ids.is_empty() {
-            if let Some(did) = desktop_id {
-                self.launch_desktop_id(did);
-            }
-            return;
-        }
-        let all_wins = self.current_windows();
-        let mut matches: Vec<WindowInfo> = all_wins
-            .into_iter()
-            .filter(|w| window_ids.contains(&w.id))
-            .collect();
-        if matches.is_empty() {
-            if let Some(did) = desktop_id {
-                self.launch_desktop_id(did);
-            }
-            return;
-        }
-        matches.sort_by(|a, b| a.id.cmp(&b.id));
-        if minimize_if_single_focused
-            && matches.len() == 1
-            && matches[0].focused
-            && !matches[0].minimized
-        {
-            let _ = self
-                .wm
-                .minimize_window_by_id(self.compositor_backend.as_ref(), &matches[0].id);
-            self.dock_dirty = true;
-            self.titlebar_dirty = true;
-            return;
-        }
-        let target = if let Some(min_win) = matches.iter().find(|w| w.minimized) {
-            min_win.clone()
-        } else if matches.len() == 1 {
-            matches[0].clone()
-        } else {
-            let cur_pos = matches.iter().position(|w| w.focused);
-            let next_idx = cur_pos.map(|p| (p + 1) % matches.len()).unwrap_or_else(|| {
-                self.dock_cycle_idx.get(key).copied().unwrap_or(0) % matches.len()
-            });
-            self.dock_cycle_idx.insert(key.to_string(), next_idx);
-            matches[next_idx].clone()
-        };
-        let fallback_ws = self
-            .wm
-            .origin_workspace(&target.id)
-            .map(String::from)
-            .unwrap_or_else(|| "1".to_string());
-        self.activate_window_info(&target, &fallback_ws);
-        self.dock_dirty = true;
-        self.titlebar_dirty = true;
-    }
-
-    fn handle_dock_button(&mut self, button: u32, pressed: bool, qh: &QueueHandle<Self>) {
-        const BTN_LEFT: u32 = 272;
-        const BTN_RIGHT: u32 = 273;
-        let scale = self
-            .dock_surf
-            .as_ref()
-            .map(|d| d.scale_num.max(1.0))
-            .unwrap_or(1.0);
-        let px = self.pointer_x * scale;
-        let py = self.pointer_y * scale;
-        if !pressed {
-            if button == BTN_LEFT {
-                if let Some((from_idx, to_idx, was_active)) = self.dock_state.finish_drag() {
-                    if was_active {
-                        let items = self.dock_state.items.clone();
-                        let pinned_n = self.dock_state.pinned_count();
-                        self.commit_dock_reorder(&items, from_idx, to_idx, pinned_n);
-                        self.dock_dirty = true;
-                        self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Pointer);
-                    } else if let Some(item) = self.dock_state.items.get(from_idx).cloned() {
-                        self.dock_state.close_context_menu();
-                        self.activate_dock_item(
-                            &item.key,
-                            item.desktop_id.as_deref(),
-                            &item.window_ids,
-                            true,
-                        );
-                    }
-                    if !self.dock_hovered {
-                        self.dock_schedule_hide();
-                    }
-                }
-            }
-            return;
-        }
-        if self.config.dock_autohide && self.dock_progress < 0.35 {
-            return;
-        }
-        let Some(hit) = self.dock_state.hit_test(px, py) else {
-            if self.dock_state.close_context_menu() {
-                self.render_dock(qh);
-            }
-            return;
-        };
-        if button == BTN_RIGHT {
-            if let DockHit::App(idx) = hit {
-                self.dock_state.open_context_menu(idx);
-                self.render_dock(qh);
-            }
-            return;
-        }
-        if button != BTN_LEFT {
-            return;
-        }
-        match hit {
-            DockHit::App(idx) => {
-                self.dock_state.begin_drag(idx, px);
-            }
-            DockHit::AppsLauncher => {
-                self.dock_state.close_context_menu();
-                self.pending_open_apps = true;
-            }
-            DockHit::MenuPin(idx) => {
-                if let Some(item) = self.dock_state.items.get(idx).cloned() {
-                    let pin_key = item.desktop_id.unwrap_or(item.key);
-                    self.config.toggle_pin(&pin_key);
-                }
-                self.dock_state.close_context_menu();
-                self.dock_dirty = true;
-            }
-            DockHit::MenuNewWindow(idx) => {
-                if let Some(item) = self.dock_state.items.get(idx).cloned() {
-                    if let Some(did) = item.desktop_id {
-                        self.launch_desktop_id(&did);
-                    }
-                }
-                self.dock_state.close_context_menu();
-                self.render_dock(qh);
-            }
-            DockHit::MenuClose(idx) => {
-                if let Some(item) = self.dock_state.items.get(idx).cloned() {
-                    for wid in item.window_ids {
-                        let _ = self.compositor_backend.close_window(&wid);
-                    }
-                }
-                self.dock_state.close_context_menu();
-                self.dock_dirty = true;
-            }
-        }
-    }
-
-    fn hide_titlebar(&mut self) {
-        self.titlebar_drag = None;
-        self.hide_snap_preview();
-        self.titlebar_state = None;
-        if let Some(tb) = self.titlebar_surf.take() {
-            tb.destroy();
-        }
-        if self.pointer_surface == PointerSurface::Titlebar {
-            self.pointer_surface = PointerSurface::None;
-        }
-    }
-
-    fn hide_snap_preview(&mut self) {
-        if let Some(sp) = self.snap_preview.take() {
-            sp.destroy();
-        }
-    }
-
-    fn show_or_update_snap_preview(
-        &mut self,
-        qh: &QueueHandle<Self>,
-        eq: &mut EventQueue<Self>,
-        zone: SnapState,
-        wa: (i32, i32, i32, i32),
-    ) {
-        let g = compute_target_geom(wa, zone, self.wm.snap_gap());
-        let (Some(compositor), Some(layer_shell), Some(shm)) = (
-            self.compositor.clone(),
-            self.layer_shell.clone(),
-            self.shm.clone(),
-        ) else {
-            return;
-        };
-
-        if self.snap_preview.is_none() {
-            let out_idx = self.active_output_index();
-            let wl_out = out_idx.map(|i| self.outputs[i].output.clone());
-            let (fw, fh) = out_idx
-                .map(|i| {
-                    (
-                        self.outputs[i].width.max(320) as u32,
-                        self.outputs[i].height.max(200) as u32,
-                    )
-                })
-                .unwrap_or((1280, 800));
-            let surface = compositor.create_surface(qh, ());
-            // Make click-through so snap preview never steals mouse input during drag!
-            let empty_region = compositor.create_region(qh, ());
-            surface.set_input_region(Some(&empty_region));
-            empty_region.destroy();
-
-            let layer = layer_shell.get_layer_surface(
-                &surface,
-                wl_out.as_ref(),
-                zwlr_layer_shell_v1::Layer::Top,
-                "strawhat-snap".to_string(),
-                qh,
-                (),
-            );
-            use zwlr_layer_surface_v1::Anchor;
-            layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-            layer.set_exclusive_zone(-1);
-            layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
-            layer.set_size(0, 0);
-            surface.commit();
-
-            self.snap_preview = Some(SnapPreviewSurface {
-                surface,
-                layer,
-                buffers: DoubleBuffer::new(),
-                logical_w: fw,
-                logical_h: fh,
-                configured: false,
-            });
-            let deadline = Instant::now() + Duration::from_millis(120);
-            while Instant::now() < deadline {
-                let _ = eq.roundtrip(self);
-                if self
-                    .snap_preview
-                    .as_ref()
-                    .map(|s| s.configured)
-                    .unwrap_or(true)
-                {
-                    break;
-                }
-            }
-        }
-
-        let Some(sp) = self.snap_preview.as_mut() else {
-            return;
-        };
-        let (pw, ph) = (sp.logical_w.max(1), sp.logical_h.max(1));
-        let Some(mut pixmap) = Pixmap::new(pw, ph) else {
-            return;
-        };
-        render_snap_preview(
-            &mut pixmap,
-            RectF {
-                x: g.x as f32,
-                y: g.y as f32,
-                w: g.w as f32,
-                h: g.h as f32,
-            },
-            1.0,
-        );
-        if let Ok((_, buf)) = sp
-            .buffers
-            .acquire_with(&shm, qh, pw, ph, BufferSlot::SnapPreview)
-        {
-            buf.write_pixmap_argb8888(&pixmap);
-            sp.surface.attach(Some(&buf.buffer), 0, 0);
-            sp.surface.damage_buffer(0, 0, pw as i32, ph as i32);
-            sp.surface.commit();
-        }
-    }
-
-    fn sync_titlebar(&mut self, qh: &QueueHandle<Self>, eq: &mut EventQueue<Self>) {
-        // Never move/destroy the titlebar while the user is actively dragging it!
-        if self.titlebar_drag.is_some() {
-            return;
-        }
-        if !self.config.window_titlebar
-            || !matches!(self.active_mode, ActiveMode::None)
-            || self.compositor_backend.name() != "hyprland"
-            || self.compositor_backend.has_native_titlebars()
-        {
-            self.hide_titlebar();
-            return;
-        }
-        let Some(win) = self.compositor_backend.active_window() else {
-            self.hide_titlebar();
-            return;
-        };
-        if !win.floating
-            || win.fullscreen
-            || win.minimized
-            || window_has_csd(&win, &mut self.csd_cache)
-        {
-            self.hide_titlebar();
-            return;
-        }
-
-        let wa = work_area_for_window(self.compositor_backend.as_ref(), &win);
-        let is_max =
-            self.wm.is_maximized(&win.id) || (win.width >= wa.2 - 20 && win.height >= wa.3 - 20);
-        let icon_name = self
-            .apps
-            .icon_name_for_window(&win.app_id)
-            .map(String::from);
-        let mut st = TitlebarState::new(win, icon_name, wa, is_max);
-        if let Some(prev) = &self.titlebar_state {
-            if prev.window.id == st.window.id {
-                st.hover = prev.hover;
-                st.last_drag_click = prev.last_drag_click;
-            }
-        }
-        let (ml, mt, tw, th) = (st.margin_left, st.margin_top, st.width, st.height);
-
-        let (Some(compositor), Some(layer_shell)) =
-            (self.compositor.clone(), self.layer_shell.clone())
-        else {
-            return;
-        };
-        let needs_create = self
-            .titlebar_surf
-            .as_ref()
-            .map(|t| t.closed_by_compositor)
-            .unwrap_or(true);
-        if needs_create {
-            if let Some(old) = self.titlebar_surf.take() {
-                old.destroy();
-            }
-            let out_idx = self.active_output_index();
-            let initial_scale = self.effective_output_scale(out_idx);
-            let wl_out = out_idx.map(|i| self.outputs[i].output.clone());
-            let surface = compositor.create_surface(qh, ());
-            let viewport = self
-                .viewporter
-                .as_ref()
-                .map(|vp| vp.get_viewport(&surface, qh, ()));
-            let frac_scale = self
-                .frac_scale_mgr
-                .as_ref()
-                .map(|fm| fm.get_fractional_scale(&surface, qh, FracScaleTarget::Titlebar));
-            let layer = layer_shell.get_layer_surface(
-                &surface,
-                wl_out.as_ref(),
-                zwlr_layer_shell_v1::Layer::Top,
-                "strawhat-titlebar".to_string(),
-                qh,
-                (),
-            );
-            use zwlr_layer_surface_v1::Anchor;
-            layer.set_anchor(Anchor::Top | Anchor::Left);
-            layer.set_exclusive_zone(-1);
-            layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
-            layer.set_size(tw, th);
-            layer.set_margin(mt, 0, 0, ml);
-            surface.commit();
-            self.titlebar_surf = Some(TitlebarSurface {
-                surface,
-                layer,
-                viewport,
-                frac_scale,
-                buffers: DoubleBuffer::new(),
-                scratch: None,
-                logical_w: tw,
-                logical_h: th,
-                scale_num: initial_scale,
-                configured: false,
-                closed_by_compositor: false,
-            });
-            let deadline = Instant::now() + Duration::from_millis(120);
-            while Instant::now() < deadline {
-                let _ = eq.roundtrip(self);
-                if self
-                    .titlebar_surf
-                    .as_ref()
-                    .map(|t| t.configured)
-                    .unwrap_or(true)
-                {
-                    break;
-                }
-            }
-        } else if let Some(tb) = self.titlebar_surf.as_mut() {
-            if tb.logical_w != tw || tb.logical_h != th {
-                tb.logical_w = tw;
-                tb.logical_h = th;
-                tb.layer.set_size(tw, th);
-            }
-            tb.layer.set_margin(mt, 0, 0, ml);
-        }
-
-        self.titlebar_state = Some(st);
-        self.render_titlebar(qh);
     }
 
     fn poll_hypr_events(&mut self) {
@@ -1574,6 +560,9 @@ impl AppState {
                     while let Some(pos) = self.hypr_event_buf.find('\n') {
                         let line = self.hypr_event_buf[..pos].to_string();
                         self.hypr_event_buf.drain(..=pos);
+                        if line.starts_with("configreloaded>>") {
+                            crate::ui::theme::invalidate_theme_cache();
+                        }
                         if is_titlebar_event(&line) {
                             self.titlebar_dirty = true;
                             self.dock_dirty = true;
@@ -1587,239 +576,6 @@ impl AppState {
                 }
             }
         }
-    }
-
-    fn handle_titlebar_motion(&mut self, sx: f32, sy: f32, qh: &QueueHandle<Self>) {
-        if let Some(drag) = self.titlebar_drag.as_mut() {
-            let Some(st) = &self.titlebar_state else {
-                return;
-            };
-            let gx = st.margin_left + sx.round() as i32;
-            let gy = st.margin_top + sy.round() as i32;
-            if !drag.dragging {
-                if (gx - drag.start_gx).abs() > 5 || (gy - drag.start_gy).abs() > 5 {
-                    drag.dragging = true;
-                    if !self.dock_drag_suppressed {
-                        self.dock_drag_suppressed = true;
-                        self.dock_hide_at = None;
-                        self.dock_state.close_context_menu();
-                        if self.config.dock_autohide {
-                            self.dock_anim_start = None;
-                            self.dock_progress = 0.0;
-                            self.dock_target = 0.0;
-                        }
-                        self.dock_needs_render = true;
-                    }
-                } else {
-                    return;
-                }
-            }
-            if !drag.torn_off {
-                drag.torn_off = true;
-                if let Some(g) = self.wm.tear_off_if_snapped(
-                    self.compositor_backend.as_ref(),
-                    &drag.window,
-                    gx,
-                    gy,
-                ) {
-                    drag.window.x = g.x;
-                    drag.window.y = g.y;
-                    drag.window.width = g.w;
-                    drag.window.height = g.h;
-                    drag.grab_dx = g.w / 2;
-                    drag.grab_dy = 0;
-                }
-            }
-            if drag.last_move.elapsed() >= Duration::from_millis(16) {
-                drag.last_move = Instant::now();
-                let wa = work_area_for_window(self.compositor_backend.as_ref(), &drag.window);
-                let nx = gx - drag.grab_dx;
-                let ny = (gy - drag.grab_dy).max(wa.1);
-                let _ = self.compositor_backend.set_window_geometry(
-                    &drag.window.id,
-                    nx,
-                    ny,
-                    drag.window.width,
-                    drag.window.height,
-                );
-                let zone = detect_edge_snap_zone(gx, gy, wa, 18, 96);
-                if zone != drag.snap_zone {
-                    drag.snap_zone = zone;
-                    self.pending_snap_preview = Some(zone.map(|z| (z, wa)));
-                }
-            }
-            return;
-        }
-
-        let mut hover_changed = false;
-        let mut shape = wp_cursor_shape_device_v1::Shape::Default;
-        let tb_scale = self
-            .titlebar_surf
-            .as_ref()
-            .map(|t| t.scale_num.max(1.0))
-            .unwrap_or(1.0);
-        if let Some(st) = &mut self.titlebar_state {
-            let hit = st.hit_test(sx * tb_scale, sy * tb_scale);
-            shape = match hit {
-                TitlebarHit::Minimize | TitlebarHit::Maximize | TitlebarHit::Close => {
-                    wp_cursor_shape_device_v1::Shape::Pointer
-                }
-                TitlebarHit::DragArea => wp_cursor_shape_device_v1::Shape::Grab,
-            };
-            if st.hover != Some(hit) {
-                st.hover = Some(hit);
-                hover_changed = true;
-            }
-        }
-        self.set_cursor_shape(shape);
-        if hover_changed {
-            self.render_titlebar(qh);
-        }
-    }
-
-    fn handle_titlebar_button(&mut self, button: u32, pressed: bool, qh: &QueueHandle<Self>) {
-        const BTN_LEFT: u32 = 272;
-        if button != BTN_LEFT {
-            return;
-        }
-        if !pressed {
-            if let Some(drag) = self.titlebar_drag.take() {
-                self.pending_snap_preview = Some(None);
-                if self.dock_drag_suppressed {
-                    self.dock_drag_suppressed = false;
-                    self.dock_needs_render = true;
-                }
-                if drag.dragging {
-                    if let Some(zone) = drag.snap_zone {
-                        let _ = self.wm.snap_window_to_zone(
-                            self.compositor_backend.as_ref(),
-                            &drag.window,
-                            zone,
-                        );
-                    }
-                    self.titlebar_dirty = true;
-                } else {
-                    // Check double-click on titlebar to maximize/restore
-                    let is_double = self
-                        .titlebar_state
-                        .as_mut()
-                        .map(|st| {
-                            let now = Instant::now();
-                            let dbl = st
-                                .last_drag_click
-                                .map(|prev| now.duration_since(prev) <= Duration::from_millis(350))
-                                .unwrap_or(false);
-                            st.last_drag_click = if dbl { None } else { Some(now) };
-                            dbl
-                        })
-                        .unwrap_or(false);
-                    if is_double {
-                        let _ = self.wm.perform(
-                            self.compositor_backend.as_ref(),
-                            crate::ipc::WindowAction::Maximize,
-                        );
-                        self.titlebar_dirty = true;
-                    }
-                }
-            }
-            return;
-        }
-
-        let tb_scale = self
-            .titlebar_surf
-            .as_ref()
-            .map(|t| t.scale_num.max(1.0))
-            .unwrap_or(1.0);
-        let Some((hit, win, ml, mt)) = self.titlebar_state.as_ref().map(|st| {
-            (
-                st.hit_test(self.pointer_x * tb_scale, self.pointer_y * tb_scale),
-                st.window.clone(),
-                st.margin_left,
-                st.margin_top,
-            )
-        }) else {
-            return;
-        };
-
-        match hit {
-            TitlebarHit::Minimize => {
-                let _ = self
-                    .wm
-                    .minimize_window_by_id(self.compositor_backend.as_ref(), &win.id);
-                self.titlebar_dirty = true;
-            }
-            TitlebarHit::Maximize => {
-                let _ = self.compositor_backend.focus_window(&win.id);
-                let _ = self.wm.perform(
-                    self.compositor_backend.as_ref(),
-                    crate::ipc::WindowAction::Maximize,
-                );
-                self.titlebar_dirty = true;
-            }
-            TitlebarHit::Close => {
-                let _ = self.compositor_backend.close_window(&win.id);
-                self.titlebar_dirty = true;
-            }
-            TitlebarHit::DragArea => {
-                let _ = self.compositor_backend.focus_window(&win.id);
-                let gx = ml + self.pointer_x.round() as i32;
-                let gy = mt + self.pointer_y.round() as i32;
-                self.titlebar_drag = Some(TitlebarDrag {
-                    grab_dx: gx - win.x,
-                    grab_dy: gy - win.y,
-                    start_gx: gx,
-                    start_gy: gy,
-                    window: win,
-                    dragging: false,
-                    torn_off: false,
-                    last_move: Instant::now() - Duration::from_millis(50),
-                    snap_zone: None,
-                });
-                let _ = qh;
-            }
-        }
-    }
-
-    fn render_titlebar(&mut self, qh: &QueueHandle<Self>) {
-        let Some(shm) = self.shm.clone() else {
-            return;
-        };
-        let (Some(tb), Some(st)) = (self.titlebar_surf.as_mut(), self.titlebar_state.as_mut())
-        else {
-            return;
-        };
-        if tb.closed_by_compositor {
-            return;
-        }
-        let scale = tb.scale_num.max(1.0);
-        let (pw, ph) = tb.physical_size();
-        let reuse = tb
-            .scratch
-            .as_ref()
-            .map(|p| p.width() == pw && p.height() == ph)
-            .unwrap_or(false);
-        if !reuse {
-            tb.scratch = Pixmap::new(pw, ph);
-        }
-        let Some(mut pixmap) = tb.scratch.take() else {
-            return;
-        };
-        st.render(&mut pixmap, scale, &mut self.text, &mut self.icons);
-        if let Some(vp) = &tb.viewport {
-            vp.set_destination(tb.logical_w as i32, tb.logical_h as i32);
-        } else {
-            tb.surface.set_buffer_scale(scale.round().max(1.0) as i32);
-        }
-        if let Ok((_, buf)) = tb
-            .buffers
-            .acquire_with(&shm, qh, pw, ph, BufferSlot::Titlebar)
-        {
-            buf.write_pixmap_argb8888(&pixmap);
-            tb.surface.attach(Some(&buf.buffer), 0, 0);
-            tb.surface.damage_buffer(0, 0, pw as i32, ph as i32);
-            tb.surface.commit();
-        }
-        tb.scratch = Some(pixmap);
     }
 
     fn open_overlay_surface(
@@ -1842,7 +598,6 @@ impl AppState {
             .as_ref()
             .ok_or("zwlr_layer_shell_v1 unavailable on this compositor")?
             .clone();
-
         let out_idx = self.active_output_index();
         let wl_out = out_idx.map(|i| self.outputs[i].output.clone());
         let initial_scale = self.effective_output_scale(out_idx);
@@ -1856,48 +611,27 @@ impl AppState {
                 )
             })
             .unwrap_or((1280, 800));
-
-        let surface = compositor.create_surface(qh, ());
-        let viewport = self
-            .viewporter
-            .as_ref()
-            .map(|vp| vp.get_viewport(&surface, qh, ()));
-        let frac_scale = self
-            .frac_scale_mgr
-            .as_ref()
-            .map(|fm| fm.get_fractional_scale(&surface, qh, FracScaleTarget::Overlay));
-
-        let layer = layer_shell.get_layer_surface(
-            &surface,
+        use zwlr_layer_surface_v1::Anchor;
+        self.overlay = Some(LayerSurfaceBuf::create(
+            &compositor,
+            &layer_shell,
+            self.viewporter.as_ref(),
+            self.frac_scale_mgr.as_ref(),
+            Some(FracScaleTarget::Overlay),
             wl_out.as_ref(),
             zwlr_layer_shell_v1::Layer::Overlay,
-            namespace.to_string(),
+            namespace,
+            Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            -1,
+            interactivity,
+            (0, 0),
+            None,
+            false,
+            fallback_w,
+            fallback_h,
+            initial_scale,
             qh,
-            (),
-        );
-        use zwlr_layer_surface_v1::Anchor;
-        layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(interactivity);
-        layer.set_size(0, 0);
-        surface.commit();
-
-        self.overlay = Some(OverlaySurface {
-            surface,
-            layer,
-            viewport,
-            frac_scale,
-            buffers: DoubleBuffer::new(),
-            scratch: None,
-            logical_w: fallback_w,
-            logical_h: fallback_h,
-            scale_num: initial_scale,
-            configured: false,
-            closed_by_compositor: false,
-            frame_pending: false,
-            last_commit: Instant::now() - Duration::from_millis(100),
-        });
-
+        ));
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             let _ = eq.roundtrip(self);
@@ -1913,446 +647,6 @@ impl AppState {
         Ok(())
     }
 
-    fn save_and_copy_screenshot(
-        &mut self,
-        pixmap: &Pixmap,
-        qh: &QueueHandle<Self>,
-    ) -> Result<(String, usize, &'static str), String> {
-        let png_bytes = encode_png_opaque(pixmap)?;
-        let byte_len = png_bytes.len();
-        let dir = self.config.resolved_screenshot_dir();
-        let path = save_screenshot_file(&dir, &png_bytes)?;
-        let clip_backend = self.copy_png_to_clipboard(png_bytes, qh)?;
-        if self.config.show_notifications {
-            notify_screenshot(&path);
-        }
-        Ok((path.display().to_string(), byte_len, clip_backend))
-    }
-
-    fn copy_png_to_clipboard(
-        &mut self,
-        png_bytes: Vec<u8>,
-        qh: &QueueHandle<Self>,
-    ) -> Result<&'static str, String> {
-        self.ensure_data_devices(qh);
-        let fallback_slice = png_bytes.clone();
-        self.clipboard.store_png(png_bytes);
-
-        if let (Some(mgr), Some(dev)) = (self.ext_data_mgr.clone(), self.ext_data_dev.clone()) {
-            if let Some(old) = self.clip_source.ext.take() {
-                old.destroy();
-            }
-            let src = mgr.create_data_source(qh, ());
-            src.offer("image/png".to_string());
-            dev.set_selection(Some(&src));
-            self.clip_source.ext = Some(src);
-            return Ok("ext-data-control");
-        }
-
-        if let (Some(mgr), Some(dev)) = (self.wlr_data_mgr.clone(), self.wlr_data_dev.clone()) {
-            if let Some(old) = self.clip_source.wlr.take() {
-                old.destroy();
-            }
-            let src = mgr.create_data_source(qh, ());
-            src.offer("image/png".to_string());
-            dev.set_selection(Some(&src));
-            self.clip_source.wlr = Some(src);
-            return Ok("wlr-data-control");
-        }
-
-        fallback_wl_copy(&fallback_slice)?;
-        Ok("wl-copy")
-    }
-
-    fn copy_text_to_clipboard(
-        &mut self,
-        text: String,
-        qh: &QueueHandle<Self>,
-    ) -> Result<&'static str, String> {
-        self.ensure_data_devices(qh);
-        let fallback_text = text.clone();
-        self.clipboard.store_text(text);
-
-        if let (Some(mgr), Some(dev)) = (self.ext_data_mgr.clone(), self.ext_data_dev.clone()) {
-            if let Some(old) = self.clip_source.ext.take() {
-                old.destroy();
-            }
-            let src = mgr.create_data_source(qh, ());
-            for mime in [
-                "text/plain;charset=utf-8",
-                "text/plain",
-                "UTF8_STRING",
-                "STRING",
-            ] {
-                src.offer(mime.to_string());
-            }
-            dev.set_selection(Some(&src));
-            self.clip_source.ext = Some(src);
-            return Ok("ext-data-control");
-        }
-
-        if let (Some(mgr), Some(dev)) = (self.wlr_data_mgr.clone(), self.wlr_data_dev.clone()) {
-            if let Some(old) = self.clip_source.wlr.take() {
-                old.destroy();
-            }
-            let src = mgr.create_data_source(qh, ());
-            for mime in [
-                "text/plain;charset=utf-8",
-                "text/plain",
-                "UTF8_STRING",
-                "STRING",
-            ] {
-                src.offer(mime.to_string());
-            }
-            dev.set_selection(Some(&src));
-            self.clip_source.wlr = Some(src);
-            return Ok("wlr-data-control");
-        }
-
-        fallback_wl_copy_text(&fallback_text)?;
-        Ok("wl-copy")
-    }
-
-    fn run_ocr_on_pixmap(
-        &mut self,
-        pixmap: &Pixmap,
-        qh: &QueueHandle<Self>,
-    ) -> Result<(String, &'static str), String> {
-        let text = run_ocr(pixmap, &self.config.ocr_langs)?;
-        let clip = if !text.is_empty() {
-            self.copy_text_to_clipboard(text.clone(), qh)?
-        } else {
-            "none"
-        };
-        if self.config.show_notifications {
-            notify_ocr(&text);
-        }
-        Ok((text, clip))
-    }
-
-    fn capture_active_output(
-        &mut self,
-        qh: &QueueHandle<Self>,
-        eq: &mut EventQueue<Self>,
-        timeout_ms: u64,
-    ) -> Option<Pixmap> {
-        let out_idx = self.active_output_index()?;
-        let output = self.outputs[out_idx].output.clone();
-        let shm = self.shm.clone()?;
-
-        // Primary: ext_image_copy_capture_v1 + ext_output_image_capture_source_manager_v1
-        if let (Some(copy_mgr), Some(out_src_mgr)) =
-            (self.ext_copy_mgr.clone(), self.ext_out_src_mgr.clone())
-        {
-            let cap_id = self.next_cap_id;
-            self.next_cap_id += 1;
-            let source = out_src_mgr.create_source(&output, qh, ());
-            let session = copy_mgr.create_session(
-                &source,
-                ext_image_copy_capture_manager_v1::Options::empty(),
-                qh,
-                cap_id,
-            );
-            self.ext_caps.insert(
-                cap_id,
-                ExtCapJob {
-                    _source: source,
-                    session,
-                    frame: None,
-                    width: 0,
-                    height: 0,
-                    formats: Vec::new(),
-                    shm_buf: None,
-                    transform: wl_output::Transform::Normal,
-                    done_meta: false,
-                    ready: false,
-                    failed: false,
-                    stopped: false,
-                },
-            );
-            let res = self.pump_ext_captures(&shm, qh, eq, Duration::from_millis(timeout_ms));
-            if let Some(pm) = res.into_iter().next().map(|(_, pm)| pm) {
-                return Some(pm);
-            }
-        }
-
-        // Fallback: zwlr_screencopy_manager_v1
-        if let Some(sc_mgr) = self.wlr_screencopy_mgr.clone() {
-            let cap_id = self.next_cap_id;
-            self.next_cap_id += 1;
-            let frame = sc_mgr.capture_output(0, &output, qh, cap_id);
-            self.wlr_caps.insert(
-                cap_id,
-                WlrCapJob {
-                    frame,
-                    width: 0,
-                    height: 0,
-                    stride: 0,
-                    format: None,
-                    y_invert: false,
-                    buffer_done: false,
-                    shm_buf: None,
-                    ready: false,
-                    failed: false,
-                },
-            );
-            return self.pump_wlr_capture(cap_id, &shm, qh, eq, Duration::from_millis(timeout_ms));
-        }
-
-        None
-    }
-
-    fn capture_all_toplevels(
-        &mut self,
-        qh: &QueueHandle<Self>,
-        eq: &mut EventQueue<Self>,
-    ) -> HashMap<String, Pixmap> {
-        let mut results = HashMap::new();
-        let (Some(copy_mgr), Some(top_src_mgr), Some(shm)) = (
-            self.ext_copy_mgr.clone(),
-            self.ext_top_src_mgr.clone(),
-            self.shm.clone(),
-        ) else {
-            return results;
-        };
-
-        let mut id_map: HashMap<u64, String> = HashMap::new();
-        for entry in &self.ext_toplevels {
-            if entry.closed || entry.identifier.is_empty() {
-                continue;
-            }
-            let cap_id = self.next_cap_id;
-            self.next_cap_id += 1;
-            let source = top_src_mgr.create_source(&entry.handle, qh, ());
-            let session = copy_mgr.create_session(
-                &source,
-                ext_image_copy_capture_manager_v1::Options::empty(),
-                qh,
-                cap_id,
-            );
-            self.ext_caps.insert(
-                cap_id,
-                ExtCapJob {
-                    _source: source,
-                    session,
-                    frame: None,
-                    width: 0,
-                    height: 0,
-                    formats: Vec::new(),
-                    shm_buf: None,
-                    transform: wl_output::Transform::Normal,
-                    done_meta: false,
-                    ready: false,
-                    failed: false,
-                    stopped: false,
-                },
-            );
-            id_map.insert(cap_id, entry.identifier.clone());
-        }
-
-        if id_map.is_empty() {
-            return results;
-        }
-        // Wait up to 140ms for all window thumbnails in parallel!
-        for (cap_id, pm) in self.pump_ext_captures(&shm, qh, eq, Duration::from_millis(140)) {
-            if let Some(ident) = id_map.remove(&cap_id) {
-                results.insert(ident, pm);
-            }
-        }
-        results
-    }
-
-    fn pump_ext_captures(
-        &mut self,
-        shm: &wl_shm::WlShm,
-        qh: &QueueHandle<Self>,
-        eq: &mut EventQueue<Self>,
-        budget: Duration,
-    ) -> Vec<(u64, Pixmap)> {
-        let deadline = Instant::now() + budget;
-        let Some(conn) = self.conn.clone() else {
-            return Vec::new();
-        };
-        while !self.ext_caps.is_empty() && Instant::now() < deadline {
-            let _ = eq.dispatch_pending(self);
-
-            // Start frame capture for any session whose metadata just completed.
-            let ready_meta: Vec<u64> = self
-                .ext_caps
-                .iter()
-                .filter(|(_, j)| j.done_meta && j.frame.is_none() && !j.stopped && !j.failed)
-                .map(|(&id, _)| id)
-                .collect();
-            for id in ready_meta {
-                if let Some(job) = self.ext_caps.get_mut(&id) {
-                    if let Some(fmt) = pick_preferred_shm_format(&job.formats) {
-                        if let Ok(buf) = ShmBuffer::create(
-                            shm,
-                            qh,
-                            job.width,
-                            job.height,
-                            fmt,
-                            BufferSlot::Capture,
-                        ) {
-                            let frame = job.session.create_frame(qh, id);
-                            frame.attach_buffer(&buf.buffer);
-                            frame.damage_buffer(0, 0, job.width as i32, job.height as i32);
-                            frame.capture();
-                            job.shm_buf = Some(buf);
-                            job.frame = Some(frame);
-                        } else {
-                            job.failed = true;
-                        }
-                    } else {
-                        job.failed = true;
-                    }
-                }
-            }
-
-            let all_done = self
-                .ext_caps
-                .values()
-                .all(|j| j.ready || j.failed || j.stopped);
-            if all_done {
-                break;
-            }
-
-            let _ = conn.flush();
-            let remain = deadline.saturating_duration_since(Instant::now());
-            if remain.is_zero() {
-                break;
-            }
-            if let Some(guard) = eq.prepare_read() {
-                let fd = guard.connection_fd();
-                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-                let ts = rustix::event::Timespec {
-                    tv_sec: remain.as_secs() as i64,
-                    tv_nsec: remain.subsec_nanos() as i64,
-                };
-                let _ = poll(&mut fds, Some(&ts));
-                if fds[0].revents().contains(PollFlags::IN) {
-                    let _ = guard.read();
-                } else {
-                    drop(guard);
-                }
-            }
-        }
-        let _ = eq.dispatch_pending(self);
-
-        let jobs: Vec<(u64, ExtCapJob)> = self.ext_caps.drain().collect();
-        let mut out = Vec::new();
-        for (id, job) in jobs {
-            if job.ready {
-                if let Some(buf) = &job.shm_buf {
-                    if let Some(pm) = convert_shm_to_pixmap(
-                        buf.data(),
-                        buf.width,
-                        buf.height,
-                        buf.stride,
-                        buf.format,
-                        job.transform,
-                    ) {
-                        out.push((id, pm));
-                    }
-                }
-            }
-            if let Some(frame) = job.frame {
-                frame.destroy();
-            }
-            job.session.destroy();
-            job._source.destroy();
-        }
-        out
-    }
-
-    fn pump_wlr_capture(
-        &mut self,
-        cap_id: u64,
-        shm: &wl_shm::WlShm,
-        qh: &QueueHandle<Self>,
-        eq: &mut EventQueue<Self>,
-        budget: Duration,
-    ) -> Option<Pixmap> {
-        let deadline = Instant::now() + budget;
-        let conn = self.conn.clone()?;
-        while Instant::now() < deadline {
-            let _ = eq.dispatch_pending(self);
-            if let Some(job) = self.wlr_caps.get_mut(&cap_id) {
-                if job.buffer_done && job.shm_buf.is_none() && !job.failed {
-                    if let Some(fmt) = job.format {
-                        if let Ok(buf) = ShmBuffer::create(
-                            shm,
-                            qh,
-                            job.width,
-                            job.height,
-                            fmt,
-                            BufferSlot::Capture,
-                        ) {
-                            job.frame.copy(&buf.buffer);
-                            job.shm_buf = Some(buf);
-                        } else {
-                            job.failed = true;
-                        }
-                    } else {
-                        job.failed = true;
-                    }
-                }
-                if job.ready || job.failed {
-                    break;
-                }
-            } else {
-                break;
-            }
-            let _ = conn.flush();
-            let remain = deadline.saturating_duration_since(Instant::now());
-            if remain.is_zero() {
-                break;
-            }
-            if let Some(guard) = eq.prepare_read() {
-                let fd = guard.connection_fd();
-                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-                let ts = rustix::event::Timespec {
-                    tv_sec: remain.as_secs() as i64,
-                    tv_nsec: remain.subsec_nanos() as i64,
-                };
-                let _ = poll(&mut fds, Some(&ts));
-                if fds[0].revents().contains(PollFlags::IN) {
-                    let _ = guard.read();
-                } else {
-                    drop(guard);
-                }
-            }
-        }
-        let _ = eq.dispatch_pending(self);
-
-        let job = self.wlr_caps.remove(&cap_id)?;
-        let res = if job.ready {
-            job.shm_buf.as_ref().and_then(|buf| {
-                let transform = if job.y_invert {
-                    wl_output::Transform::Flipped180
-                } else {
-                    wl_output::Transform::Normal
-                };
-                convert_shm_to_pixmap(
-                    buf.data(),
-                    buf.width,
-                    buf.height,
-                    if job.stride > 0 {
-                        job.stride
-                    } else {
-                        buf.stride
-                    },
-                    buf.format,
-                    transform,
-                )
-            })
-        } else {
-            None
-        };
-        job.frame.destroy();
-        res
-    }
-
     fn open_overview_or_apps(
         &mut self,
         mode: OverlayViewMode,
@@ -2362,7 +656,6 @@ impl AppState {
         crate::ui::theme::refresh_system_theme(self.config.follow_system_theme);
         self.apps.refresh_if_needed();
 
-        // If already in Overview/AppGrid, just switch mode seamlessly!
         if let ActiveMode::Overview(ov) = &mut self.active_mode {
             if ov.mode != mode {
                 ov.mode = mode;
@@ -2377,27 +670,15 @@ impl AppState {
             return Ok(());
         }
 
-        // Capture backdrop + live thumbnails BEFORE mapping overlay.
         let backdrop = self.capture_active_output(qh, eq, 350);
-        let mut thumbs = if mode == OverlayViewMode::Overview {
-            self.capture_all_toplevels(qh, eq)
-        } else {
-            HashMap::new()
-        };
-
         let raw_windows = self.current_windows();
         let workspaces = self.current_workspaces(&raw_windows);
-        let active_ws_ids: Vec<String> = workspaces
-            .iter()
-            .filter(|w| w.active)
-            .map(|w| w.id.clone())
-            .collect();
-        let monitors: Vec<MonitorInfo> = self.compositor_backend.monitors();
-        let active_mon = monitors
-            .iter()
+        let monitor_aspect = self
+            .compositor_backend
+            .monitors()
+            .into_iter()
             .find(|m| m.focused)
-            .or_else(|| monitors.first());
-        let monitor_aspect = active_mon
+            .or_else(|| self.compositor_backend.monitors().into_iter().next())
             .map(|m| m.width.max(1) as f32 / m.height.max(1) as f32)
             .or_else(|| {
                 self.active_output_index().map(|i| {
@@ -2406,74 +687,28 @@ impl AppState {
                 })
             })
             .unwrap_or(16.0 / 10.0);
-        let fallback_ws_id = workspaces
-            .iter()
-            .find(|w| w.active)
-            .or_else(|| workspaces.first())
-            .map(|w| w.id.clone())
-            .unwrap_or_else(|| "1".to_string());
 
-        let mut overview_windows = Vec::with_capacity(raw_windows.len());
-        for win in raw_windows {
-            let mut thumb = win.stable_id.as_deref().and_then(|sid| thumbs.remove(sid));
-
-            // Match by title/app_id against remaining ext_toplevel captures if stableId differed
-            if thumb.is_none() && !thumbs.is_empty() {
-                if let Some(ext) = self.ext_toplevels.iter().find(|e| {
-                    !e.closed
-                        && thumbs.contains_key(&e.identifier)
-                        && e.app_id.eq_ignore_ascii_case(&win.app_id)
-                        && e.title == win.title
-                }) {
-                    thumb = thumbs.remove(&ext.identifier);
-                }
-            }
-
-            // Fallback: crop from live output frame for visible windows on active workspace
-            if thumb.is_none()
-                && !win.minimized
-                && active_ws_ids.contains(&win.workspace_id)
-                && win.width > 16
-                && win.height > 16
-            {
-                if let (Some(bg), Some(mon)) = (&backdrop, active_mon) {
-                    let sx = bg.width() as f32 / mon.width.max(1) as f32;
-                    let sy = bg.height() as f32 / mon.height.max(1) as f32;
-                    let rx = ((win.x - mon.x) as f32 * sx).round() as i32;
-                    let ry = ((win.y - mon.y) as f32 * sy).round() as i32;
-                    let rw = (win.width as f32 * sx).round().max(1.0) as u32;
-                    let rh = (win.height as f32 * sy).round().max(1.0) as u32;
-                    thumb = crop_pixmap(bg, rx, ry, rw, rh);
-                }
-            }
-
-            let display_ws_id = if win.minimized {
-                self.wm
-                    .origin_workspace(&win.id)
-                    .map(String::from)
-                    .unwrap_or_else(|| fallback_ws_id.clone())
-            } else if !win.workspace_id.is_empty() {
-                win.workspace_id.clone()
-            } else {
-                fallback_ws_id.clone()
-            };
-
-            let icon_name = self
-                .apps
-                .icon_name_for_window(&win.app_id)
-                .map(String::from);
-            overview_windows.push(OverviewWindow {
-                info: win,
-                thumbnail: thumb,
-                icon_name,
-                display_ws_id,
-            });
-        }
+        let snapshots = self.collect_window_snapshots(
+            mode == OverlayViewMode::Overview,
+            backdrop.as_ref(),
+            &workspaces,
+            raw_windows,
+            qh,
+            eq,
+        );
+        let overview_windows: Vec<OverviewWindow> = snapshots
+            .into_iter()
+            .map(|s| OverviewWindow {
+                info: s.info,
+                thumbnail: s.thumbnail,
+                icon_name: s.icon_name,
+                display_ws_id: s.display_ws_id,
+            })
+            .collect();
 
         let wallpaper = self.wallpaper_cache.get();
         self.hide_titlebar();
         self.hide_dock();
-
         self.open_overlay_surface(
             qh,
             eq,
@@ -2524,75 +759,24 @@ impl AppState {
             return Ok(());
         }
         let backdrop = self.capture_active_output(qh, eq, 220);
-        let mut thumbs = self.capture_all_toplevels(qh, eq);
         let workspaces = self.current_workspaces(&raw_windows);
-        let active_ws_ids: Vec<String> = workspaces
-            .iter()
-            .filter(|w| w.active)
-            .map(|w| w.id.clone())
+        let snapshots = self.collect_window_snapshots(
+            true,
+            backdrop.as_ref(),
+            &workspaces,
+            raw_windows,
+            qh,
+            eq,
+        );
+        let sw_windows: Vec<SwitcherWindow> = snapshots
+            .into_iter()
+            .map(|s| SwitcherWindow {
+                info: s.info,
+                thumbnail: s.thumbnail,
+                icon_name: s.icon_name,
+                display_ws_id: s.display_ws_id,
+            })
             .collect();
-        let monitors: Vec<MonitorInfo> = self.compositor_backend.monitors();
-        let active_mon = monitors
-            .iter()
-            .find(|m| m.focused)
-            .or_else(|| monitors.first());
-        let fallback_ws_id = workspaces
-            .iter()
-            .find(|w| w.active)
-            .or_else(|| workspaces.first())
-            .map(|w| w.id.clone())
-            .unwrap_or_else(|| "1".to_string());
-
-        let mut sw_windows = Vec::with_capacity(raw_windows.len());
-        for win in raw_windows {
-            let mut thumb = win.stable_id.as_deref().and_then(|sid| thumbs.remove(sid));
-            if thumb.is_none() && !thumbs.is_empty() {
-                if let Some(ext) = self.ext_toplevels.iter().find(|e| {
-                    !e.closed
-                        && thumbs.contains_key(&e.identifier)
-                        && e.app_id.eq_ignore_ascii_case(&win.app_id)
-                        && e.title == win.title
-                }) {
-                    thumb = thumbs.remove(&ext.identifier);
-                }
-            }
-            if thumb.is_none()
-                && !win.minimized
-                && active_ws_ids.contains(&win.workspace_id)
-                && win.width > 16
-                && win.height > 16
-            {
-                if let (Some(bg), Some(mon)) = (&backdrop, active_mon) {
-                    let sx = bg.width() as f32 / mon.width.max(1) as f32;
-                    let sy = bg.height() as f32 / mon.height.max(1) as f32;
-                    let rx = ((win.x - mon.x) as f32 * sx).round() as i32;
-                    let ry = ((win.y - mon.y) as f32 * sy).round() as i32;
-                    let rw = (win.width as f32 * sx).round().max(1.0) as u32;
-                    let rh = (win.height as f32 * sy).round().max(1.0) as u32;
-                    thumb = crop_pixmap(bg, rx, ry, rw, rh);
-                }
-            }
-            let display_ws_id = if win.minimized {
-                self.wm
-                    .origin_workspace(&win.id)
-                    .map(String::from)
-                    .unwrap_or_else(|| fallback_ws_id.clone())
-            } else if !win.workspace_id.is_empty() {
-                win.workspace_id.clone()
-            } else {
-                fallback_ws_id.clone()
-            };
-            let icon_name = self
-                .apps
-                .icon_name_for_window(&win.app_id)
-                .map(String::from);
-            sw_windows.push(SwitcherWindow {
-                info: win,
-                thumbnail: thumb,
-                icon_name,
-                display_ws_id,
-            });
-        }
 
         self.hide_titlebar();
         self.hide_dock();
@@ -2604,10 +788,53 @@ impl AppState {
         )?;
         self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
         self.active_mode = ActiveMode::Switcher(SwitcherState::new(sw_windows, reverse, hold));
-        self.anim_start = None;
+        self.anim_start = Some(Instant::now());
         self.ws_anim_start = None;
         self.needs_redraw = true;
         Ok(())
+    }
+
+    fn handle_switcher_click(&mut self) -> bool {
+        let ActiveMode::Switcher(sw) = &self.active_mode else {
+            return false;
+        };
+        let buf_scale = self.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
+        let pos = if self.pointer_surface == PointerSurface::Overlay {
+            Some((self.pointer_x * buf_scale, self.pointer_y * buf_scale))
+        } else if let Some((cx, cy)) = self.compositor_backend.cursor_pos() {
+            let mons = self.compositor_backend.monitors();
+            let mon = self
+                .active_output_index()
+                .and_then(|i| {
+                    let name = &self.outputs[i].name;
+                    mons.iter().find(|m| !name.is_empty() && m.name == *name)
+                })
+                .or_else(|| mons.iter().find(|m| m.focused))
+                .or_else(|| mons.first());
+            let (ox, oy) = mon.map(|m| (m.x, m.y)).unwrap_or((0, 0));
+            Some(((cx - ox) as f32 * buf_scale, (cy - oy) as f32 * buf_scale))
+        } else {
+            None
+        };
+        let hit = pos
+            .and_then(|(px, py)| sw.hit_test(px, py))
+            .or(sw.hover_idx);
+        let panel_rect = sw.panel_rect;
+        if let Some(idx) = hit {
+            if let ActiveMode::Switcher(sw) = &mut self.active_mode {
+                sw.selected = idx;
+            }
+            self.commit_switcher();
+            return true;
+        }
+        if let (Some((px, py)), Some(panel)) = (pos, panel_rect) {
+            if !panel.contains(px, py) {
+                self.last_switcher_commit = Some(Instant::now());
+                self.close_overlay();
+                return true;
+            }
+        }
+        false
     }
 
     fn commit_switcher(&mut self) {
@@ -2668,7 +895,7 @@ impl AppState {
             return Ok(self.mode_name());
         }
         if let Some(prev_sw) = self.last_switcher_commit {
-            if now.duration_since(prev_sw) < Duration::from_millis(300) {
+            if now.duration_since(prev_sw) < Duration::from_millis(450) {
                 return Ok(self.mode_name());
             }
         }
@@ -2769,12 +996,20 @@ impl AppState {
         match &mut self.active_mode {
             ActiveMode::None => {}
             ActiveMode::Switcher(sw) => match action {
-                KeyAction::Tab | KeyAction::Right | KeyAction::Down => {
+                KeyAction::Tab | KeyAction::Right => {
                     sw.step(false);
                     self.needs_redraw = true;
                 }
-                KeyAction::ShiftTab | KeyAction::Left | KeyAction::Up => {
+                KeyAction::ShiftTab | KeyAction::Left => {
                     sw.step(true);
+                    self.needs_redraw = true;
+                }
+                KeyAction::Down => {
+                    sw.step_row(true);
+                    self.needs_redraw = true;
+                }
+                KeyAction::Up => {
+                    sw.step_row(false);
                     self.needs_redraw = true;
                 }
                 KeyAction::Enter | KeyAction::SuperReleased | KeyAction::SuperTap => {
@@ -3485,44 +1720,52 @@ impl AppState {
             return;
         }
 
-        // Update animations (overview open + workspace carousel slide)
-        if let ActiveMode::Overview(state) = &mut self.active_mode {
-            if let Some(start) = self.anim_start {
-                let dur = self.config.animation_ms.max(1) as f32;
-                let t = (start.elapsed().as_secs_f32() * 1000.0) / dur;
-                state.anim_progress = t.clamp(0.0, 1.0);
-                if t >= 1.0 {
-                    self.anim_start = None;
+        // Update animations (overview open + workspace carousel slide + switcher pop-in)
+        match &mut self.active_mode {
+            ActiveMode::Overview(state) => {
+                if let Some(start) = self.anim_start {
+                    let dur = self.config.animation_ms.max(1) as f32;
+                    let t = (start.elapsed().as_secs_f32() * 1000.0) / dur;
+                    state.anim_progress = t.clamp(0.0, 1.0);
+                    if t >= 1.0 {
+                        self.anim_start = None;
+                    }
+                } else {
+                    state.anim_progress = 1.0;
                 }
-            } else {
-                state.anim_progress = 1.0;
-            }
-            if let Some(ws_start) = self.ws_anim_start {
-                let dur = 180.0f32;
-                let t = (ws_start.elapsed().as_secs_f32() * 1000.0) / dur;
-                let e = ease_out_cubic(t.clamp(0.0, 1.0));
-                state.carousel_pos =
-                    state.carousel_from + (state.carousel_target - state.carousel_from) * e;
-                if t >= 1.0 {
+                if let Some(ws_start) = self.ws_anim_start {
+                    let dur = 135.0f32;
+                    let t = (ws_start.elapsed().as_secs_f32() * 1000.0) / dur;
+                    let e = ease_out_quint(t.clamp(0.0, 1.0));
+                    state.carousel_pos =
+                        state.carousel_from + (state.carousel_target - state.carousel_from) * e;
+                    if t >= 1.0 {
+                        state.carousel_pos = state.carousel_target;
+                        self.ws_anim_start = None;
+                    }
+                } else {
                     state.carousel_pos = state.carousel_target;
-                    self.ws_anim_start = None;
                 }
-            } else {
-                state.carousel_pos = state.carousel_target;
             }
+            ActiveMode::Switcher(sw) => {
+                if let Some(start) = self.anim_start {
+                    let t = (start.elapsed().as_secs_f32() * 1000.0) / 90.0;
+                    sw.anim_progress = t.clamp(0.0, 1.0);
+                    if t >= 1.0 {
+                        self.anim_start = None;
+                    }
+                } else {
+                    sw.anim_progress = 1.0;
+                }
+            }
+            _ => {}
         }
 
         let (pw, ph) = ov.physical_size();
-        let scale = ov.scale_num;
-        let reuse = ov
-            .scratch
-            .as_ref()
-            .map(|p| p.width() == pw && p.height() == ph)
-            .unwrap_or(false);
-        if !reuse {
-            ov.scratch = Pixmap::new(pw, ph);
-        }
-        let Some(mut pixmap) = ov.scratch.take() else {
+        let buf_scale = ov.scale_num;
+        let density = Self::compute_ui_density(ov.logical_h, self.config.ui_scale);
+        let ui_scale = buf_scale * density;
+        let Some(mut pixmap) = ov.take_scratch(pw, ph) else {
             return;
         };
 
@@ -3534,44 +1777,34 @@ impl AppState {
             ActiveMode::Overview(state) => {
                 state.render(
                     &mut pixmap,
-                    scale,
+                    ui_scale,
                     &mut self.text,
                     &mut self.icons,
                     &self.apps,
                 );
             }
             ActiveMode::Switcher(state) => {
-                state.render(&mut pixmap, scale, &mut self.text, &mut self.icons);
+                state.render(&mut pixmap, ui_scale, &mut self.text, &mut self.icons);
             }
             ActiveMode::Screenshot(state) => {
-                state.render(&mut pixmap, scale, &mut self.text);
+                state.render(&mut pixmap, ui_scale, &mut self.text);
             }
             ActiveMode::Magnifier(state) => {
                 render_magnifier(&mut pixmap, state);
             }
         }
 
-        let Ok((_, buf)) = ov.buffers.acquire(&shm, qh, pw, ph) else {
-            ov.scratch = Some(pixmap);
-            return;
-        };
-        buf.write_pixmap_argb8888(&pixmap);
+        let ok = ov.commit_pixmap(
+            &shm,
+            qh,
+            &pixmap,
+            BufferSlot::Overlay,
+            Some(CallbackKind::OverlayFrame),
+        );
         ov.scratch = Some(pixmap);
-
-        if let Some(vp) = &ov.viewport {
-            vp.set_destination(ov.logical_w as i32, ov.logical_h as i32);
-        } else {
-            ov.surface.set_buffer_scale(scale.round().max(1.0) as i32);
+        if !ok {
+            return;
         }
-        ov.surface.attach(Some(&buf.buffer), 0, 0);
-        ov.surface.damage_buffer(0, 0, pw as i32, ph as i32);
-
-        if !ov.frame_pending {
-            ov.surface.frame(qh, CallbackKind::OverlayFrame);
-            ov.frame_pending = true;
-            ov.last_commit = Instant::now();
-        }
-        ov.surface.commit();
         self.needs_redraw = false;
     }
 
@@ -3612,6 +1845,19 @@ impl AppState {
                 IpcResponse::ok_data(json!({ "mode": self.mode_name(), "workspace_idx": index }))
             }
             IpcCommand::Window { action } => {
+                if matches!(action, WindowAction::SnapAtCursor) {
+                    if matches!(self.active_mode, ActiveMode::Switcher(_)) {
+                        self.handle_switcher_click();
+                        return IpcResponse::ok_data(json!({ "result": "switcher-click" }));
+                    }
+                    if self
+                        .last_switcher_commit
+                        .map(|t| t.elapsed() < Duration::from_millis(400))
+                        .unwrap_or(false)
+                    {
+                        return IpcResponse::ok_data(json!({ "result": "switcher-suppressed" }));
+                    }
+                }
                 let res = self.wm.perform(self.compositor_backend.as_ref(), action);
                 self.titlebar_dirty = true;
                 self.dock_dirty = true;
@@ -3621,6 +1867,14 @@ impl AppState {
                 }
             }
             IpcCommand::DragUpdate { x, y } => {
+                if matches!(self.active_mode, ActiveMode::Switcher(_))
+                    || self
+                        .last_switcher_commit
+                        .map(|t| t.elapsed() < Duration::from_millis(400))
+                        .unwrap_or(false)
+                {
+                    return IpcResponse::ok_data(json!({ "zone": serde_json::Value::Null }));
+                }
                 if !self.dock_drag_suppressed {
                     self.dock_drag_suppressed = true;
                     self.dock_hide_at = None;
@@ -3651,6 +1905,14 @@ impl AppState {
                 IpcResponse::ok_data(json!({ "zone": self.external_drag_zone.map(|z| z.label()) }))
             }
             IpcCommand::DragEnd => {
+                if matches!(self.active_mode, ActiveMode::Switcher(_))
+                    || self
+                        .last_switcher_commit
+                        .map(|t| t.elapsed() < Duration::from_millis(400))
+                        .unwrap_or(false)
+                {
+                    return IpcResponse::ok_data(json!({ "result": "switcher-suppressed" }));
+                }
                 if self.dock_drag_suppressed {
                     self.dock_drag_suppressed = false;
                     self.dock_needs_render = true;
@@ -3694,6 +1956,10 @@ impl AppState {
                     Ok(()) => IpcResponse::ok_data(json!({ "mode": self.mode_name() })),
                     Err(e) => IpcResponse::err(e),
                 }
+            }
+            IpcCommand::SwitcherClick => {
+                let handled = self.handle_switcher_click();
+                IpcResponse::ok_data(json!({ "handled": handled, "mode": self.mode_name() }))
             }
             IpcCommand::Close => {
                 self.close_overlay();
@@ -3970,15 +2236,15 @@ fn event_loop(
         }
         if let Some(start) = state.dock_anim_start {
             let dur_ms = if state.dock_target > 0.5 {
-                140.0
+                105.0
             } else {
-                150.0
+                110.0
             };
             let t = (start.elapsed().as_secs_f32() * 1000.0 / dur_ms).clamp(0.0, 1.0);
             let eased = if state.dock_target > 0.5 {
-                ease_out_cubic(t)
+                ease_out_quart(t)
             } else {
-                t * t
+                ease_out_cubic(t)
             };
             state.dock_progress =
                 state.dock_anim_from + (state.dock_target - state.dock_anim_from) * eased;
@@ -4036,7 +2302,7 @@ fn event_loop(
             bump(next_caret.as_millis() as i64);
         }
         if state.anim_start.is_some() || state.ws_anim_start.is_some() {
-            bump(16);
+            bump(8);
         } else if waiting_overlay_frame {
             if let Some(ov) = &state.overlay {
                 let rem = Duration::from_millis(35).saturating_sub(ov.last_commit.elapsed());
@@ -4048,7 +2314,7 @@ fn event_loop(
             bump(d.as_millis() as i64);
         }
         if state.dock_anim_start.is_some() {
-            bump(16);
+            bump(8);
         }
 
         let ipc_fd = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) };
@@ -4166,1142 +2432,3 @@ fn accept_ipc_requests(
 // ============================================================
 // Wayland Dispatch Implementations
 // ============================================================
-
-impl Dispatch<wl_registry::WlRegistry, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
-                }
-                "wl_shm" => {
-                    state.shm = Some(registry.bind(name, version.min(2), qh, ()));
-                }
-                "wl_output" => {
-                    let output = registry.bind(name, version.min(4), qh, name);
-                    state.outputs.push(OutputEntry {
-                        output,
-                        name: format!("output-{name}"),
-                        scale: 1,
-                        width: 1280,
-                        height: 800,
-                        x: 0,
-                        y: 0,
-                    });
-                }
-                "wl_seat" => {
-                    if state.seat.is_none() {
-                        state.seat = Some(registry.bind(name, version.min(9), qh, ()));
-                    }
-                }
-                "zwlr_layer_shell_v1" => {
-                    state.layer_shell = Some(registry.bind(name, version.min(5), qh, ()));
-                }
-                "wp_cursor_shape_manager_v1" => {
-                    state.cursor_shape_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "wp_viewporter" => {
-                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "wp_fractional_scale_manager_v1" => {
-                    state.frac_scale_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "ext_foreign_toplevel_list_v1" => {
-                    state.ext_toplevel_list = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "zwlr_foreign_toplevel_manager_v1" => {
-                    state.wlr_toplevel_mgr = Some(registry.bind(name, version.min(3), qh, ()));
-                }
-                "ext_workspace_manager_v1" => {
-                    state.ext_workspace_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "ext_image_copy_capture_manager_v1" => {
-                    state.ext_copy_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "ext_output_image_capture_source_manager_v1" => {
-                    state.ext_out_src_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
-                    state.ext_top_src_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "zwlr_screencopy_manager_v1" => {
-                    state.wlr_screencopy_mgr = Some(registry.bind(name, version.min(3), qh, ()));
-                }
-                "ext_data_control_manager_v1" => {
-                    state.ext_data_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "zwlr_data_control_manager_v1" => {
-                    state.wlr_data_mgr = Some(registry.bind(name, version.min(2), qh, ()));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl Dispatch<wl_output::WlOutput, u32> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &wl_output::WlOutput,
-        event: wl_output::Event,
-        reg_name: &u32,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let Some(pos) = state.outputs.iter().position(|o| {
-            o.output
-                .data::<u32>()
-                .map(|d| d == reg_name)
-                .unwrap_or(false)
-        }) {
-            let out = &mut state.outputs[pos];
-            match event {
-                wl_output::Event::Name { name } => out.name = name,
-                wl_output::Event::Geometry { x, y, .. } => {
-                    out.x = x;
-                    out.y = y;
-                }
-                wl_output::Event::Mode {
-                    flags: WEnum::Value(f),
-                    width,
-                    height,
-                    ..
-                } if f.contains(wl_output::Mode::Current) => {
-                    out.width = width;
-                    out.height = height;
-                }
-                wl_output::Event::Scale { factor } => {
-                    out.scale = factor.max(1);
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &wl_buffer::WlBuffer,
-        event: wl_buffer::Event,
-        slot: &BufferSlot,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_buffer::Event::Release = event {
-            match *slot {
-                BufferSlot::Overlay(idx) => {
-                    if let Some(ov) = &mut state.overlay {
-                        ov.buffers.release(idx);
-                    }
-                }
-                BufferSlot::Titlebar(idx) => {
-                    if let Some(tb) = &mut state.titlebar_surf {
-                        tb.buffers.release(idx);
-                    }
-                }
-                BufferSlot::SnapPreview(idx) => {
-                    if let Some(sp) = &mut state.snap_preview {
-                        sp.buffers.release(idx);
-                    }
-                }
-                BufferSlot::Dock(idx) => {
-                    if let Some(d) = &mut state.dock_surf {
-                        d.buffers.release(idx);
-                    }
-                }
-                BufferSlot::Capture => {}
-            }
-        }
-    }
-}
-
-impl Dispatch<wl_callback::WlCallback, CallbackKind> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &wl_callback::WlCallback,
-        event: wl_callback::Event,
-        kind: &CallbackKind,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_callback::Event::Done { .. } = event {
-            match kind {
-                CallbackKind::OverlayFrame => {
-                    if let Some(ov) = &mut state.overlay {
-                        ov.frame_pending = false;
-                    }
-                    if state.anim_start.is_some() || state.ws_anim_start.is_some() {
-                        state.needs_redraw = true;
-                    }
-                }
-                CallbackKind::DockFrame => {
-                    if let Some(d) = &mut state.dock_surf {
-                        d.frame_pending = false;
-                    }
-                    if state.dock_anim_start.is_some() {
-                        state.dock_needs_render = true;
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Dispatch<wl_seat::WlSeat, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        seat: &wl_seat::WlSeat,
-        event: wl_seat::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(caps),
-        } = event
-        {
-            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
-                let ptr = seat.get_pointer(qh, ());
-                if let Some(mgr) = &state.cursor_shape_mgr {
-                    state.cursor_shape_dev = Some(mgr.get_pointer(&ptr, qh, ()));
-                }
-                state.pointer = Some(ptr);
-            }
-            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard_obj.is_none() {
-                state.keyboard_obj = Some(seat.get_keyboard(qh, ()));
-            }
-        }
-    }
-}
-
-impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &wl_pointer::WlPointer,
-        event: wl_pointer::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_pointer::Event::Enter {
-                serial,
-                surface,
-                surface_x,
-                surface_y,
-            } => {
-                state.pointer_enter_serial = serial;
-                state.pointer_active = true;
-                state.pointer_x = surface_x as f32;
-                state.pointer_y = surface_y as f32;
-                if state
-                    .titlebar_surf
-                    .as_ref()
-                    .map(|t| t.surface == surface)
-                    .unwrap_or(false)
-                {
-                    state.pointer_surface = PointerSurface::Titlebar;
-                    state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
-                } else if state
-                    .dock_surf
-                    .as_ref()
-                    .map(|d| d.surface == surface)
-                    .unwrap_or(false)
-                {
-                    state.pointer_surface = PointerSurface::Dock;
-                    state.dock_hovered = true;
-                    state.dock_hide_at = None;
-                    state.dock_reveal(qh);
-                    if !state.config.dock_autohide || state.dock_progress > 0.5 {
-                        state.handle_dock_motion(surface_x as f32, surface_y as f32, qh);
-                    } else {
-                        state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
-                    }
-                } else if state
-                    .overlay
-                    .as_ref()
-                    .map(|o| o.surface == surface)
-                    .unwrap_or(false)
-                {
-                    state.pointer_surface = PointerSurface::Overlay;
-                    let shape = match state.active_mode {
-                        ActiveMode::Screenshot(_) => wp_cursor_shape_device_v1::Shape::Crosshair,
-                        _ => wp_cursor_shape_device_v1::Shape::Default,
-                    };
-                    state.set_cursor_shape(shape);
-                } else {
-                    state.pointer_surface = PointerSurface::None;
-                }
-            }
-            wl_pointer::Event::Leave { .. } => {
-                state.pointer_active = false;
-                if let ActiveMode::Screenshot(ss) = &mut state.active_mode {
-                    if ss.set_hover(None) {
-                        state.needs_redraw = true;
-                    }
-                }
-                if state.titlebar_drag.is_none() {
-                    if state.pointer_surface == PointerSurface::Titlebar {
-                        if let Some(st) = &mut state.titlebar_state {
-                            if st.hover.take().is_some() {
-                                state.render_titlebar(qh);
-                            }
-                        }
-                    } else if state.pointer_surface == PointerSurface::Dock {
-                        state.dock_hovered = false;
-                        if state.dock_state.set_hover(None) {
-                            state.render_dock(qh);
-                        }
-                        state.dock_schedule_hide();
-                    }
-                    state.pointer_surface = PointerSurface::None;
-                }
-            }
-            wl_pointer::Event::Motion {
-                surface_x,
-                surface_y,
-                ..
-            } => {
-                state.pointer_x = surface_x as f32;
-                state.pointer_y = surface_y as f32;
-                if state.pointer_surface == PointerSurface::Titlebar
-                    || state.titlebar_drag.is_some()
-                {
-                    state.handle_titlebar_motion(surface_x as f32, surface_y as f32, qh);
-                    return;
-                }
-                if state.pointer_surface == PointerSurface::Dock {
-                    if state.dock_hovered && state.dock_target < 0.5 {
-                        state.dock_reveal(qh);
-                    }
-                    if !state.config.dock_autohide || state.dock_progress > 0.2 {
-                        state.handle_dock_motion(surface_x as f32, surface_y as f32, qh);
-                    }
-                    return;
-                }
-                let scale = state.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
-                let px = state.pointer_x * scale;
-                let py = state.pointer_y * scale;
-                match &mut state.active_mode {
-                    ActiveMode::Overview(ov) => {
-                        let dock_drag_changed = if ov.dock.drag.is_some() {
-                            ov.dock.update_drag(px, scale)
-                        } else {
-                            false
-                        };
-                        let dock_dragging =
-                            ov.dock.drag.as_ref().map(|d| d.active).unwrap_or(false);
-                        if let Some(drag) = &mut ov.drag_window {
-                            drag.cur_x = px;
-                            drag.cur_y = py;
-                            let dx = px - drag.start_x;
-                            let dy = py - drag.start_y;
-                            if !drag.active && (dx * dx + dy * dy).sqrt() > 10.0 * scale {
-                                drag.active = true;
-                            }
-                        }
-                        if dock_dragging {
-                            state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Grabbing);
-                            if dock_drag_changed {
-                                state.needs_redraw = true;
-                            }
-                        } else {
-                            let target = ov.hit_test(px, py);
-                            let hover_changed = ov.hover_target.as_ref() != Some(&target);
-                            if hover_changed {
-                                ov.hover_target = Some(target.clone());
-                            }
-                            let shape = match target {
-                                HitTarget::WindowCard(_)
-                                | HitTarget::WindowClose(_)
-                                | HitTarget::AppTile(_)
-                                | HitTarget::HiddenFolder
-                                | HitTarget::HiddenBack
-                                | HitTarget::AppMenuPin(_)
-                                | HitTarget::AppMenuToggleHide(_)
-                                | HitTarget::Dock(_)
-                                | HitTarget::WorkspaceThumb(_)
-                                | HitTarget::WorkspaceCard(_)
-                                | HitTarget::SearchClear
-                                | HitTarget::SearchWindowRow(_)
-                                | HitTarget::SearchAppRow(_) => {
-                                    wp_cursor_shape_device_v1::Shape::Pointer
-                                }
-                                HitTarget::SearchBar => wp_cursor_shape_device_v1::Shape::Text,
-                                HitTarget::Background => wp_cursor_shape_device_v1::Shape::Default,
-                            };
-                            let should_redraw =
-                                hover_changed || ov.drag_window.is_some() || dock_drag_changed;
-                            state.set_cursor_shape(shape);
-                            if should_redraw {
-                                state.needs_redraw = true;
-                            }
-                        }
-                    }
-                    ActiveMode::Screenshot(ss) => {
-                        let (ov_w, ov_h) = state
-                            .overlay
-                            .as_ref()
-                            .map(|o| o.physical_size())
-                            .unwrap_or((ss.frozen.width(), ss.frozen.height()));
-                        if ss.dragging_toolbar {
-                            ss.update_toolbar_drag(px, py, ov_w as f32, ov_h as f32);
-                            state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Grabbing);
-                            state.needs_redraw = true;
-                            return;
-                        }
-                        let hover_hit = if ss.dragging {
-                            None
-                        } else {
-                            ss.hit_test_toolbar(px, py)
-                        };
-                        if ss.set_hover(hover_hit) {
-                            state.needs_redraw = true;
-                        }
-                        let shape = if hover_hit == Some(ToolbarHit::DragHandle)
-                            || (hover_hit.is_none() && ss.is_over_toolbar(px, py))
-                        {
-                            wp_cursor_shape_device_v1::Shape::Grab
-                        } else if hover_hit.is_some() {
-                            wp_cursor_shape_device_v1::Shape::Pointer
-                        } else {
-                            wp_cursor_shape_device_v1::Shape::Crosshair
-                        };
-                        if ss.dragging {
-                            match ss.tool {
-                                ScreenshotTool::Select | ScreenshotTool::Ocr => {
-                                    ss.current = Some((px, py));
-                                }
-                                ScreenshotTool::Pen
-                                | ScreenshotTool::Arrow
-                                | ScreenshotTool::Rect
-                                | ScreenshotTool::Highlighter => {
-                                    ss.update_draw(px, py, ov_w, ov_h);
-                                }
-                            }
-                            state.needs_redraw = true;
-                        }
-                        state.set_cursor_shape(shape);
-                    }
-                    ActiveMode::Switcher(sw) => {
-                        let hov = sw.hit_test(px, py);
-                        if sw.hover_idx != hov {
-                            sw.hover_idx = hov;
-                            state.needs_redraw = true;
-                        }
-                        let shape = if hov.is_some() {
-                            wp_cursor_shape_device_v1::Shape::Pointer
-                        } else {
-                            wp_cursor_shape_device_v1::Shape::Default
-                        };
-                        state.set_cursor_shape(shape);
-                    }
-                    ActiveMode::Magnifier(mag) => {
-                        mag.pointer_x = px;
-                        mag.pointer_y = py;
-                        state.needs_redraw = true;
-                    }
-                    ActiveMode::None => {}
-                }
-            }
-            wl_pointer::Event::Button {
-                button,
-                state: btn_state,
-                ..
-            } => {
-                let pressed = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                if state.pointer_surface == PointerSurface::Titlebar
-                    || state.titlebar_drag.is_some()
-                {
-                    state.handle_titlebar_button(button, pressed, qh);
-                    return;
-                }
-                if state.pointer_surface == PointerSurface::Dock {
-                    state.handle_dock_button(button, pressed, qh);
-                    return;
-                }
-                state.handle_pointer_click(button, pressed, qh);
-            }
-            wl_pointer::Event::Axis {
-                axis: WEnum::Value(axis),
-                value,
-                ..
-            } => {
-                if let ActiveMode::Overview(ov) = &mut state.active_mode {
-                    if ov.mode == OverlayViewMode::AppGrid
-                        && ov.search_query.is_empty()
-                        && axis == wl_pointer::Axis::VerticalScroll
-                    {
-                        let ov_scale = state.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
-                        ov.scroll_by((value as f32) * 2.5 * ov_scale);
-                        state.needs_redraw = true;
-                    } else if ov.mode == OverlayViewMode::Overview
-                        && ov.search_query.is_empty()
-                        && value.abs() > 1.0
-                    {
-                        let ok_cool = state
-                            .last_ws_wheel
-                            .map(|t| t.elapsed() >= Duration::from_millis(140))
-                            .unwrap_or(true);
-                        if ok_cool {
-                            state.last_ws_wheel = Some(Instant::now());
-                            let next = if value > 0.0 {
-                                ov.selected_ws_idx.saturating_add(1)
-                            } else {
-                                ov.selected_ws_idx.saturating_sub(1)
-                            };
-                            if ov.select_workspace(next) {
-                                state.ws_anim_start = Some(Instant::now());
-                                state.needs_redraw = true;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
-        event: wl_keyboard::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_keyboard::Event::Keymap {
-                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
-                fd,
-                size,
-            } => {
-                state.kb.on_keymap(fd, size);
-            }
-            wl_keyboard::Event::Modifiers {
-                mods_depressed,
-                mods_latched,
-                mods_locked,
-                group,
-                ..
-            } => {
-                state
-                    .kb
-                    .on_modifiers(mods_depressed, mods_latched, mods_locked, group);
-                if let ActiveMode::Switcher(sw) = &mut state.active_mode {
-                    if state.kb.is_super_down() {
-                        sw.saw_super_held = true;
-                    } else if sw.saw_super_held
-                        || (sw.hold_mode
-                            && !sw.got_initial_mods
-                            && sw.opened_at.elapsed() < Duration::from_millis(500))
-                    {
-                        state.pending_actions.push(KeyAction::SuperReleased);
-                    }
-                    sw.got_initial_mods = true;
-                }
-            }
-            wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.kb.on_repeat_info(rate, delay);
-            }
-            wl_keyboard::Event::Key {
-                key,
-                state: key_state,
-                ..
-            } => {
-                let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
-                if let Some(action) = state.kb.on_key(key, pressed) {
-                    state.pending_actions.push(action);
-                }
-            }
-            wl_keyboard::Event::Leave { .. } => {
-                state.kb.clear_held();
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
-        event: zwlr_layer_surface_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_layer_surface_v1::Event::Configure {
-                serial,
-                width,
-                height,
-            } => {
-                surface.ack_configure(serial);
-                if state
-                    .overlay
-                    .as_ref()
-                    .map(|o| &o.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(ov) = &mut state.overlay {
-                        if width > 0 {
-                            ov.logical_w = width;
-                        }
-                        if height > 0 {
-                            ov.logical_h = height;
-                        }
-                        ov.configured = true;
-                    }
-                    state.needs_redraw = true;
-                } else if state
-                    .titlebar_surf
-                    .as_ref()
-                    .map(|t| &t.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(tb) = &mut state.titlebar_surf {
-                        if width > 0 {
-                            tb.logical_w = width;
-                        }
-                        if height > 0 {
-                            tb.logical_h = height;
-                        }
-                        tb.configured = true;
-                    }
-                } else if state
-                    .snap_preview
-                    .as_ref()
-                    .map(|s| &s.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(sp) = &mut state.snap_preview {
-                        if width > 0 {
-                            sp.logical_w = width;
-                        }
-                        if height > 0 {
-                            sp.logical_h = height;
-                        }
-                        sp.configured = true;
-                    }
-                } else if state
-                    .dock_surf
-                    .as_ref()
-                    .map(|d| &d.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(d) = &mut state.dock_surf {
-                        if width > 0 {
-                            d.logical_w = width;
-                        }
-                        if height > 0 {
-                            d.logical_h = height;
-                        }
-                        d.configured = true;
-                    }
-                }
-            }
-            zwlr_layer_surface_v1::Event::Closed => {
-                if state
-                    .overlay
-                    .as_ref()
-                    .map(|o| &o.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(ov) = &mut state.overlay {
-                        ov.closed_by_compositor = true;
-                    }
-                } else if state
-                    .titlebar_surf
-                    .as_ref()
-                    .map(|t| &t.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(tb) = &mut state.titlebar_surf {
-                        tb.closed_by_compositor = true;
-                    }
-                } else if state
-                    .snap_preview
-                    .as_ref()
-                    .map(|s| &s.layer == surface)
-                    .unwrap_or(false)
-                {
-                    state.snap_preview = None;
-                } else if state
-                    .dock_surf
-                    .as_ref()
-                    .map(|d| &d.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(d) = &mut state.dock_surf {
-                        d.closed_by_compositor = true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, FracScaleTarget> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
-        event: wp_fractional_scale_v1::Event,
-        target: &FracScaleTarget,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            let s = state
-                .config
-                .ui_scale
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| v.clamp(0.75, 3.0))
-                .unwrap_or_else(|| (scale as f32 / 120.0).clamp(1.0, 4.0));
-            match target {
-                FracScaleTarget::Overlay => {
-                    if let Some(ov) = &mut state.overlay {
-                        if (ov.scale_num - s).abs() > 0.01 {
-                            ov.scale_num = s;
-                            state.needs_redraw = true;
-                        }
-                    }
-                }
-                FracScaleTarget::Dock => {
-                    if let Some(d) = &mut state.dock_surf {
-                        if (d.scale_num - s).abs() > 0.01 {
-                            d.scale_num = s;
-                            state.dock_needs_render = true;
-                        }
-                    }
-                }
-                FracScaleTarget::Titlebar => {
-                    if let Some(tb) = &mut state.titlebar_surf {
-                        if (tb.scale_num - s).abs() > 0.01 {
-                            tb.scale_num = s;
-                            state.titlebar_dirty = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
-        event: ext_foreign_toplevel_list_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
-            state.ext_toplevels.push(ExtToplevelEntry {
-                handle: toplevel,
-                identifier: String::new(),
-                title: String::new(),
-                app_id: String::new(),
-                closed: false,
-            });
-        }
-    }
-
-    wayland_client::event_created_child!(AppState, ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, [
-        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()),
-    ]);
-}
-
-impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        proxy: &ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
-        event: ext_foreign_toplevel_handle_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(entry) = state.ext_toplevels.iter_mut().find(|e| &e.handle == proxy) else {
-            return;
-        };
-        match event {
-            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
-                entry.identifier = identifier;
-            }
-            ext_foreign_toplevel_handle_v1::Event::Title { title } => {
-                entry.title = title;
-            }
-            ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
-                entry.app_id = app_id;
-            }
-            ext_foreign_toplevel_handle_v1::Event::Closed => {
-                entry.closed = true;
-                entry.handle.destroy();
-            }
-            _ => {}
-        }
-        state.ext_toplevels.retain(|e| !e.closed);
-        state.dock_dirty = true;
-    }
-}
-
-impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
-        event: zwlr_foreign_toplevel_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
-            state.wlr_toplevels.push(WlrToplevelEntry {
-                handle: toplevel,
-                title: String::new(),
-                app_id: String::new(),
-                activated: false,
-                closed: false,
-            });
-        }
-    }
-
-    wayland_client::event_created_child!(AppState, zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, [
-        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()),
-    ]);
-}
-
-impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        proxy: &zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
-        event: zwlr_foreign_toplevel_handle_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(entry) = state.wlr_toplevels.iter_mut().find(|e| &e.handle == proxy) else {
-            return;
-        };
-        match event {
-            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => entry.title = title,
-            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => entry.app_id = app_id,
-            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
-                // zwlr_foreign_toplevel_handle_v1::State::Activated == 2u32 LE
-                entry.activated = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|&c| u32::from_ne_bytes(c) == 2);
-            }
-            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
-                entry.closed = true;
-                entry.handle.destroy();
-            }
-            _ => {}
-        }
-        state.wlr_toplevels.retain(|e| !e.closed);
-        state.dock_dirty = true;
-    }
-}
-
-impl Dispatch<ext_workspace_manager_v1::ExtWorkspaceManagerV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &ext_workspace_manager_v1::ExtWorkspaceManagerV1,
-        event: ext_workspace_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let ext_workspace_manager_v1::Event::Workspace { workspace } = event {
-            state.ext_workspaces.push(ExtWorkspaceEntry {
-                handle: workspace,
-                id: String::new(),
-                name: String::new(),
-                active: false,
-                removed: false,
-            });
-        }
-    }
-
-    wayland_client::event_created_child!(AppState, ext_workspace_manager_v1::ExtWorkspaceManagerV1, [
-        ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE => (ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1, ()),
-        ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE => (ext_workspace_handle_v1::ExtWorkspaceHandleV1, ()),
-    ]);
-}
-
-impl Dispatch<ext_workspace_handle_v1::ExtWorkspaceHandleV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        proxy: &ext_workspace_handle_v1::ExtWorkspaceHandleV1,
-        event: ext_workspace_handle_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(entry) = state.ext_workspaces.iter_mut().find(|e| &e.handle == proxy) else {
-            return;
-        };
-        match event {
-            ext_workspace_handle_v1::Event::Id { id } => entry.id = id,
-            ext_workspace_handle_v1::Event::Name { name } => entry.name = name,
-            ext_workspace_handle_v1::Event::State {
-                state: WEnum::Value(st),
-            } => {
-                entry.active = st.contains(ext_workspace_handle_v1::State::Active);
-            }
-            ext_workspace_handle_v1::Event::Removed => {
-                entry.removed = true;
-                entry.handle.destroy();
-            }
-            _ => {}
-        }
-        state.ext_workspaces.retain(|e| !e.removed);
-    }
-}
-
-impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, u64> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
-        event: ext_image_copy_capture_session_v1::Event,
-        cap_id: &u64,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(job) = state.ext_caps.get_mut(cap_id) else {
-            return;
-        };
-        match event {
-            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
-                job.width = width;
-                job.height = height;
-            }
-            ext_image_copy_capture_session_v1::Event::ShmFormat {
-                format: WEnum::Value(fmt),
-            } => {
-                job.formats.push(fmt);
-            }
-            ext_image_copy_capture_session_v1::Event::Done => {
-                job.done_meta = true;
-            }
-            ext_image_copy_capture_session_v1::Event::Stopped => {
-                job.stopped = true;
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, u64> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
-        event: ext_image_copy_capture_frame_v1::Event,
-        cap_id: &u64,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(job) = state.ext_caps.get_mut(cap_id) else {
-            return;
-        };
-        match event {
-            ext_image_copy_capture_frame_v1::Event::Transform {
-                transform: WEnum::Value(t),
-            } => {
-                job.transform = t;
-            }
-            ext_image_copy_capture_frame_v1::Event::Ready => {
-                job.ready = true;
-            }
-            ext_image_copy_capture_frame_v1::Event::Failed { .. } => {
-                job.failed = true;
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, u64> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
-        event: zwlr_screencopy_frame_v1::Event,
-        cap_id: &u64,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(job) = state.wlr_caps.get_mut(cap_id) else {
-            return;
-        };
-        match event {
-            zwlr_screencopy_frame_v1::Event::Buffer {
-                format: WEnum::Value(fmt),
-                width,
-                height,
-                stride,
-            } => {
-                if job.format.is_none()
-                    || pick_preferred_shm_format(&[fmt]).is_some()
-                        && matches!(fmt, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888)
-                {
-                    job.width = width;
-                    job.height = height;
-                    job.stride = stride;
-                    job.format = Some(fmt);
-                }
-            }
-            zwlr_screencopy_frame_v1::Event::Flags {
-                flags: WEnum::Value(f),
-            } => {
-                job.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
-            }
-            zwlr_screencopy_frame_v1::Event::BufferDone => {
-                job.buffer_done = true;
-            }
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
-                job.ready = true;
-            }
-            zwlr_screencopy_frame_v1::Event::Failed => {
-                job.failed = true;
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for AppState {
-    fn event(
-        _: &mut Self,
-        _: &ext_data_control_device_v1::ExtDataControlDeviceV1,
-        event: ext_data_control_device_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        // Destroy incoming selection offers we don't need to prevent proxy leaks.
-        match event {
-            ext_data_control_device_v1::Event::Selection { id: Some(offer) }
-            | ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
-                offer.destroy();
-            }
-            _ => {}
-        }
-    }
-
-    wayland_client::event_created_child!(AppState, ext_data_control_device_v1::ExtDataControlDeviceV1, [
-        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ext_data_control_offer_v1::ExtDataControlOfferV1, ()),
-    ]);
-}
-
-impl Dispatch<ext_data_control_source_v1::ExtDataControlSourceV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        proxy: &ext_data_control_source_v1::ExtDataControlSourceV1,
-        event: ext_data_control_source_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                state.clipboard.send_to_fd(&mime_type, fd);
-            }
-            ext_data_control_source_v1::Event::Cancelled => {
-                if state.clip_source.ext.as_ref() == Some(proxy) {
-                    state.clip_source.ext = None;
-                    state.clipboard.clear();
-                }
-                proxy.destroy();
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for AppState {
-    fn event(
-        _: &mut Self,
-        _: &zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
-        event: zwlr_data_control_device_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_device_v1::Event::Selection { id: Some(offer) }
-            | zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
-                offer.destroy();
-            }
-            _ => {}
-        }
-    }
-
-    wayland_client::event_created_child!(AppState, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()),
-    ]);
-}
-
-impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        proxy: &zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
-        event: zwlr_data_control_source_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                state.clipboard.send_to_fd(&mime_type, fd);
-            }
-            zwlr_data_control_source_v1::Event::Cancelled => {
-                if state.clip_source.wlr.as_ref() == Some(proxy) {
-                    state.clip_source.wlr = None;
-                    state.clipboard.clear();
-                }
-                proxy.destroy();
-            }
-            _ => {}
-        }
-    }
-}
-
-delegate_noop!(AppState: ignore wl_compositor::WlCompositor);
-delegate_noop!(AppState: ignore wl_region::WlRegion);
-delegate_noop!(AppState: ignore wl_shm::WlShm);
-delegate_noop!(AppState: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(AppState: ignore wl_surface::WlSurface);
-delegate_noop!(AppState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
-delegate_noop!(AppState: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
-delegate_noop!(AppState: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
-delegate_noop!(AppState: ignore wp_viewporter::WpViewporter);
-delegate_noop!(AppState: ignore wp_viewport::WpViewport);
-delegate_noop!(AppState: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
-delegate_noop!(AppState: ignore ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1);
-delegate_noop!(AppState: ignore ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1);
-delegate_noop!(AppState: ignore ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1);
-delegate_noop!(AppState: ignore ext_image_capture_source_v1::ExtImageCaptureSourceV1);
-delegate_noop!(AppState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
-delegate_noop!(AppState: ignore ext_data_control_manager_v1::ExtDataControlManagerV1);
-delegate_noop!(AppState: ignore ext_data_control_offer_v1::ExtDataControlOfferV1);
-delegate_noop!(AppState: ignore zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
-delegate_noop!(AppState: ignore zwlr_data_control_offer_v1::ZwlrDataControlOfferV1);
-delegate_noop!(AppState: ignore ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1);

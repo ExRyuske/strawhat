@@ -1,10 +1,10 @@
 use crate::apps::icons::IconCache;
 use crate::compositor::WindowInfo;
 use crate::ui::draw::{
-    downscale_to_max_dim, draw_pixmap_contain_rounded, draw_pixmap_fit, draw_shadow_rounded_rect,
-    fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
+    downscale_to_max_dim, draw_icon_or_badge, draw_pixmap_contain_rounded,
+    draw_shadow_rounded_rect, fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
 };
-use crate::ui::overview::RectF;
+use crate::ui::overview::{ease_out_quart, RectF};
 use std::time::Instant;
 use tiny_skia::{Color, Pixmap};
 
@@ -26,6 +26,8 @@ pub struct SwitcherState {
     pub saw_super_held: bool,
     pub got_initial_mods: bool,
     pub opened_at: Instant,
+    pub anim_progress: f32,
+    pub last_cols: usize,
     multi_workspace: bool,
 }
 
@@ -62,6 +64,8 @@ impl SwitcherState {
             saw_super_held: false,
             got_initial_mods: false,
             opened_at: Instant::now(),
+            anim_progress: 0.0,
+            last_cols: 1,
             multi_workspace,
         }
     }
@@ -76,6 +80,21 @@ impl SwitcherState {
             self.selected = (self.selected + len - 1) % len;
         } else {
             self.selected = (self.selected + 1) % len;
+        }
+    }
+
+    pub fn step_row(&mut self, down: bool) {
+        let len = self.windows.len();
+        if len <= 1 {
+            self.selected = 0;
+            return;
+        }
+        let cols = self.last_cols.max(1);
+        if down {
+            self.selected = (self.selected + cols) % len;
+        } else {
+            let back = cols % len;
+            self.selected = (self.selected + len - back) % len;
         }
     }
 
@@ -110,37 +129,77 @@ impl SwitcherState {
         let sw = pixmap.width() as f32;
         let sh = pixmap.height() as f32;
         let total = self.windows.len();
-        let max_vis = 7usize;
-        let vis_count = total.min(max_vis);
+        let ease = ease_out_quart(self.anim_progress.clamp(0.0, 1.0));
+        let pop = 0.96 + 0.04 * ease;
 
-        // Keep the selected card centered inside the visible slice when > 7 windows exist.
-        let start = if total <= max_vis {
+        let pad_x = 24.0 * s;
+        let pad_top = 18.0 * s;
+        let header_h = 34.0 * s;
+        let pad_bot = 20.0 * s;
+        let gap_x = 16.0 * s;
+        let gap_y = 16.0 * s;
+        let avail_w = (sw - 80.0 * s).max(280.0 * s);
+        let avail_h = (sh - 80.0 * s).max(220.0 * s);
+
+        let max_cols =
+            (((avail_w - pad_x * 2.0 + gap_x) / (210.0 * s + gap_x)).floor() as usize).clamp(1, 6);
+        let cols = total.min(max_cols).max(1);
+        self.last_cols = cols;
+        let total_rows = total.div_ceil(cols);
+
+        let mut card_w = ((avail_w - pad_x * 2.0 - gap_x * (cols - 1) as f32) / cols as f32)
+            .clamp(156.0 * s, 248.0 * s);
+        let cap_h = 30.0 * s;
+        let mut thumb_h = (card_w * 0.62).round();
+        let mut card_h = thumb_h + cap_h + 14.0 * s;
+
+        let full_h = pad_top
+            + header_h
+            + total_rows as f32 * card_h
+            + total_rows.saturating_sub(1) as f32 * gap_y
+            + pad_bot;
+        if full_h > avail_h && total_rows <= 4 {
+            let max_card_h = ((avail_h
+                - pad_top
+                - header_h
+                - pad_bot
+                - total_rows.saturating_sub(1) as f32 * gap_y)
+                / total_rows as f32)
+                .max(100.0 * s);
+            let target_w = ((max_card_h - cap_h - 14.0 * s) / 0.62).clamp(140.0 * s, card_w);
+            card_w = target_w;
+            thumb_h = (card_w * 0.62).round();
+            card_h = thumb_h + cap_h + 14.0 * s;
+        }
+
+        let max_vis_rows = (((avail_h - pad_top - header_h - pad_bot + gap_y) / (card_h + gap_y))
+            .floor() as usize)
+            .max(1);
+        let vis_rows = total_rows.min(max_vis_rows);
+        let sel_row = self.selected / cols;
+        let start_row = if total_rows <= vis_rows {
             0
         } else {
-            let half = max_vis / 2;
-            self.selected.saturating_sub(half).min(total - max_vis)
+            sel_row
+                .saturating_sub(vis_rows / 2)
+                .min(total_rows - vis_rows)
         };
-        let end = (start + vis_count).min(total);
+        let end_row = (start_row + vis_rows).min(total_rows);
 
-        let pad_x = 22.0 * s;
-        let pad_top = 18.0 * s;
-        let header_h = 30.0 * s;
-        let pad_bot = 18.0 * s;
-        let gap = 14.0 * s;
-        let avail_w = (sw - 96.0 * s).max(240.0 * s);
-        let card_w = ((avail_w - pad_x * 2.0 - gap * (vis_count.saturating_sub(1)) as f32)
-            / vis_count as f32)
-            .clamp(124.0 * s, 212.0 * s);
-        let thumb_h = (card_w * 0.62).round();
-        let cap_h = 28.0 * s;
-        let card_h = thumb_h + cap_h + 14.0 * s;
+        let base_panel_w =
+            cols as f32 * card_w + cols.saturating_sub(1) as f32 * gap_x + pad_x * 2.0;
+        let base_panel_h = pad_top
+            + header_h
+            + vis_rows as f32 * card_h
+            + vis_rows.saturating_sub(1) as f32 * gap_y
+            + pad_bot;
 
-        let panel_w =
-            vis_count as f32 * card_w + vis_count.saturating_sub(1) as f32 * gap + pad_x * 2.0;
-        let panel_h = pad_top + header_h + card_h + pad_bot;
+        let panel_w = base_panel_w * pop;
+        let panel_h = base_panel_h * pop;
         let panel_x = (sw - panel_w) * 0.5;
         let panel_y = (sh - panel_h) * 0.5;
-        let panel_r = 18.0 * s;
+        let ps = s * pop;
+        let panel_r = 18.0 * ps;
         let panel = RectF {
             x: panel_x,
             y: panel_y,
@@ -148,6 +207,15 @@ impl SwitcherState {
             h: panel_h,
         };
         self.panel_rect = Some(panel);
+
+        let sc_pad_x = pad_x * pop;
+        let sc_pad_top = pad_top * pop;
+        let sc_header_h = header_h * pop;
+        let sc_gap_x = gap_x * pop;
+        let sc_gap_y = gap_y * pop;
+        let sc_card_w = card_w * pop;
+        let sc_card_h = card_h * pop;
+        let sc_thumb_h = thumb_h * pop;
 
         draw_shadow_rounded_rect(pixmap, panel_x, panel_y, panel_w, panel_h, panel_r, 5);
         fill_rounded_rect(
@@ -166,7 +234,7 @@ impl SwitcherState {
             panel_w,
             panel_h,
             panel_r,
-            1.2 * s,
+            1.2 * ps,
             theme::border(),
         );
 
@@ -177,162 +245,172 @@ impl SwitcherState {
             } else {
                 sel_win.info.title.clone()
             };
-            let title = text.ellipsize(&header_text, panel_w - pad_x * 2.0, 14.0 * s, true);
+            let title = text.ellipsize(&header_text, panel_w - sc_pad_x * 2.0, 15.0 * ps, true);
             text.draw_centered(
                 pixmap,
                 &title,
                 panel_x + panel_w * 0.5,
-                panel_y + pad_top + 13.0 * s,
-                14.0 * s,
+                panel_y + sc_pad_top + 14.0 * ps,
+                15.0 * ps,
                 theme::text(),
                 true,
             );
         }
 
-        // Subtle overflow arrows when more than 7 windows exist
-        if start > 0 {
+        // Subtle overflow arrows when rows scroll
+        if start_row > 0 {
             text.draw_centered(
                 pixmap,
-                "‹",
-                panel_x + 11.0 * s,
-                panel_y + pad_top + header_h + card_h * 0.5,
-                18.0 * s,
+                "▲",
+                panel_x + panel_w * 0.5,
+                panel_y + sc_pad_top + sc_header_h - 4.0 * ps,
+                11.0 * ps,
                 theme::text_muted(),
                 true,
             );
         }
-        if end < total {
+        if end_row < total_rows {
             text.draw_centered(
                 pixmap,
-                "›",
-                panel_x + panel_w - 11.0 * s,
-                panel_y + pad_top + header_h + card_h * 0.5,
-                18.0 * s,
+                "▼",
+                panel_x + panel_w * 0.5,
+                panel_y + panel_h - 7.0 * ps,
+                11.0 * ps,
                 theme::text_muted(),
                 true,
             );
         }
 
-        let row_y = panel_y + pad_top + header_h;
-        for (slot, idx) in (start..end).enumerate() {
-            let win = &self.windows[idx];
-            let cx = panel_x + pad_x + slot as f32 * (card_w + gap);
-            let card = RectF {
-                x: cx,
-                y: row_y,
-                w: card_w,
-                h: card_h,
-            };
-            let is_sel = idx == self.selected;
-            let is_hov = self.hover_idx == Some(idx);
-            let cr = 12.0 * s;
+        for row_idx in start_row..end_row {
+            let start = row_idx * cols;
+            let end = (start + cols).min(total);
+            let row_count = end - start;
+            let row_w =
+                row_count as f32 * sc_card_w + row_count.saturating_sub(1) as f32 * sc_gap_x;
+            let row_x = panel_x + (panel_w - row_w) * 0.5;
+            let row_y = panel_y
+                + sc_pad_top
+                + sc_header_h
+                + (row_idx - start_row) as f32 * (sc_card_h + sc_gap_y);
 
-            fill_rounded_rect(
-                pixmap,
-                card.x,
-                card.y,
-                card.w,
-                card.h,
-                cr,
-                if is_sel {
-                    theme::accent_alpha(44)
-                } else if is_hov {
-                    theme::hover_overlay()
-                } else {
-                    theme::surface()
-                },
-            );
+            for (col_slot, idx) in (start..end).enumerate() {
+                let win = &self.windows[idx];
+                let cx = row_x + col_slot as f32 * (sc_card_w + sc_gap_x);
+                let card = RectF {
+                    x: cx,
+                    y: row_y,
+                    w: sc_card_w,
+                    h: sc_card_h,
+                };
+                let is_sel = idx == self.selected;
+                let is_hov = self.hover_idx == Some(idx);
+                let cr = 12.0 * ps;
 
-            let pad_in = 7.0 * s;
-            let thumb = RectF {
-                x: card.x + pad_in,
-                y: card.y + pad_in,
-                w: card.w - pad_in * 2.0,
-                h: thumb_h - pad_in,
-            };
-            fill_rounded_rect(
-                pixmap,
-                thumb.x,
-                thumb.y,
-                thumb.w,
-                thumb.h,
-                8.0 * s,
-                theme::card_bg(),
-            );
-            if let Some(pm) = &win.thumbnail {
-                draw_pixmap_contain_rounded(
+                fill_rounded_rect(
                     pixmap,
-                    pm,
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    cr,
+                    if is_sel {
+                        theme::accent_alpha(48)
+                    } else if is_hov {
+                        theme::hover_overlay()
+                    } else {
+                        theme::surface()
+                    },
+                );
+
+                let pad_in = 7.0 * ps;
+                let thumb = RectF {
+                    x: card.x + pad_in,
+                    y: card.y + pad_in,
+                    w: card.w - pad_in * 2.0,
+                    h: sc_thumb_h - pad_in,
+                };
+                fill_rounded_rect(
+                    pixmap,
                     thumb.x,
                     thumb.y,
                     thumb.w,
                     thumb.h,
-                    8.0 * s,
+                    8.0 * ps,
+                    theme::card_bg(),
                 );
-            } else {
-                let isz = (thumb.w.min(thumb.h) * 0.52).clamp(28.0 * s, 56.0 * s);
-                let ix = thumb.x + (thumb.w - isz) * 0.5;
-                let iy = thumb.y + (thumb.h - isz) * 0.5;
-                if let Some(icon_name) = &win.icon_name {
-                    if let Some(pm) = icons.get(icon_name, (isz.ceil() as u32).clamp(32, 128)) {
-                        draw_pixmap_fit(pixmap, pm, ix, iy, isz, isz);
-                    } else {
-                        text.draw_fallback_badge(pixmap, ix, iy, isz, &win.info.app_id);
-                    }
-                } else {
-                    text.draw_fallback_badge(pixmap, ix, iy, isz, &win.info.app_id);
-                }
-            }
-
-            // Icon + short label below thumbnail
-            let cap_y = thumb.y + thumb.h + 7.0 * s;
-            let isz = 16.0 * s;
-            if let Some(icon_name) = &win.icon_name {
-                if let Some(pm) = icons.get(icon_name, (isz.ceil() as u32).clamp(24, 64)) {
-                    draw_pixmap_fit(pixmap, pm, thumb.x + 1.0 * s, cap_y, isz, isz);
-                } else {
-                    text.draw_fallback_badge(
+                if let Some(pm) = &win.thumbnail {
+                    draw_pixmap_contain_rounded(
                         pixmap,
-                        thumb.x + 1.0 * s,
-                        cap_y,
-                        isz,
+                        pm,
+                        thumb.x,
+                        thumb.y,
+                        thumb.w,
+                        thumb.h,
+                        8.0 * ps,
+                    );
+                } else {
+                    let isz = (thumb.w.min(thumb.h) * 0.52).clamp(28.0 * ps, 58.0 * ps);
+                    let ix = thumb.x + (thumb.w - isz) * 0.5;
+                    let iy = thumb.y + (thumb.h - isz) * 0.5;
+                    draw_icon_or_badge(
+                        pixmap,
+                        icons,
+                        text,
+                        win.icon_name.as_deref(),
                         &win.info.app_id,
+                        ix,
+                        iy,
+                        isz,
+                        (isz.ceil() as u32).clamp(32, 128),
                     );
                 }
-            } else {
-                text.draw_fallback_badge(pixmap, thumb.x + 1.0 * s, cap_y, isz, &win.info.app_id);
-            }
-            let lbl_max = (thumb.w - isz - 8.0 * s).max(20.0);
-            let lbl = text.ellipsize(&win.info.title, lbl_max, 11.5 * s, is_sel);
-            text.draw(
-                pixmap,
-                &lbl,
-                thumb.x + isz + 6.0 * s,
-                cap_y + isz * 0.74,
-                11.5 * s,
-                if is_sel {
-                    theme::text()
-                } else {
-                    theme::text_muted()
-                },
-                is_sel,
-            );
 
-            stroke_rounded_rect(
-                pixmap,
-                card.x,
-                card.y,
-                card.w,
-                card.h,
-                cr,
-                if is_sel { 2.4 * s } else { 1.0 * s },
-                if is_sel {
-                    theme::accent()
-                } else {
-                    theme::border_subtle()
-                },
-            );
-            self.hit_regions.push((card, idx));
+                // Icon + short label below thumbnail
+                let cap_y = thumb.y + thumb.h + 7.0 * ps;
+                let isz = 18.0 * ps;
+                draw_icon_or_badge(
+                    pixmap,
+                    icons,
+                    text,
+                    win.icon_name.as_deref(),
+                    &win.info.app_id,
+                    thumb.x + 1.0 * ps,
+                    cap_y,
+                    isz,
+                    (isz.ceil() as u32).clamp(24, 64),
+                );
+                let lbl_max = (thumb.w - isz - 8.0 * ps).max(20.0);
+                let lbl = text.ellipsize(&win.info.title, lbl_max, 12.5 * ps, is_sel);
+                text.draw(
+                    pixmap,
+                    &lbl,
+                    thumb.x + isz + 6.0 * ps,
+                    cap_y + isz * 0.74,
+                    12.5 * ps,
+                    if is_sel {
+                        theme::text()
+                    } else {
+                        theme::text_muted()
+                    },
+                    is_sel,
+                );
+
+                stroke_rounded_rect(
+                    pixmap,
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    cr,
+                    if is_sel { 2.4 * ps } else { 1.0 * ps },
+                    if is_sel {
+                        theme::accent()
+                    } else {
+                        theme::border_subtle()
+                    },
+                );
+                self.hit_regions.push((card, idx));
+            }
         }
     }
 }
@@ -381,6 +459,28 @@ mod tests {
 
         let sw_rev = SwitcherState::new(vec![dummy_win(0), dummy_win(1), dummy_win(2)], true, true);
         assert_eq!(sw_rev.selected, 2);
+    }
+
+    #[test]
+    fn switcher_wraps_many_windows_into_multiple_rows() {
+        let wins: Vec<SwitcherWindow> = (0..10).map(dummy_win).collect();
+        let mut sw = SwitcherState::new(wins, false, true);
+        sw.anim_progress = 1.0;
+        let mut canvas = Pixmap::new(1280, 800).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+        sw.render(&mut canvas, 1.0, &mut text, &mut icons);
+        assert_eq!(sw.hit_regions.len(), 10);
+        let first_y = sw.hit_regions[0].0.y;
+        assert!(
+            sw.hit_regions
+                .iter()
+                .any(|(r, _)| (r.y - first_y).abs() > 20.0),
+            "expected multi-row layout for 10 windows"
+        );
+        let start = sw.selected;
+        sw.step_row(true);
+        assert_eq!(sw.selected, (start + sw.last_cols) % 10);
     }
 
     #[test]

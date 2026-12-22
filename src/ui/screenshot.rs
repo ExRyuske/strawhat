@@ -1,6 +1,6 @@
 use crate::ui::draw::{
-    draw_shadow_rounded_rect, fill_rect, fill_rounded_rect, stroke_rounded_rect, theme,
-    TextRenderer,
+    draw_shadow_rounded_rect, draw_tooltip_pill, fill_rect, fill_rounded_rect, stroke_rounded_rect,
+    theme, TextRenderer,
 };
 use crate::ui::overview::RectF;
 use tiny_skia::{
@@ -730,52 +730,17 @@ impl ScreenshotState {
         if let Some(hover_hit) = self.hover_toolbar.filter(|_| !self.dragging_toolbar) {
             if let Some((target_rect, _)) = self.toolbar_hits.iter().find(|(_, h)| *h == hover_hit)
             {
-                let tip = hover_hit.tooltip();
-                let fs = 11.5 * s;
-                let pad_x = 11.0 * s;
-                let tw = text.measure(tip, fs, false) + pad_x * 2.0;
-                let th = 26.0 * s;
-                let anchor_x = target_rect.x + target_rect.w * 0.5;
-                let tx = (anchor_x - tw * 0.5)
-                    .max(8.0 * s)
-                    .min((screen_w - tw - 8.0 * s).max(8.0 * s));
-                let flip_above = bar_rect.y + bar_rect.h + 44.0 * s > screen_h;
-                let ty = if flip_above {
-                    (bar_rect.y - th - 10.0 * s).max(8.0 * s)
-                } else {
-                    bar_rect.y + bar_rect.h + 10.0 * s
-                };
-
-                let tri_x = anchor_x.clamp(tx + 10.0 * s, tx + tw - 10.0 * s);
-                let mut tri = PathBuilder::new();
-                if flip_above {
-                    tri.move_to(tri_x, ty + th + 5.5 * s);
-                    tri.line_to(tri_x - 5.5 * s, ty + th - 0.5 * s);
-                    tri.line_to(tri_x + 5.5 * s, ty + th - 0.5 * s);
-                } else {
-                    tri.move_to(tri_x, ty - 5.5 * s);
-                    tri.line_to(tri_x - 5.5 * s, ty + 0.5 * s);
-                    tri.line_to(tri_x + 5.5 * s, ty + 0.5 * s);
-                }
-                tri.close();
-
-                draw_shadow_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 3);
-                fill_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, theme::surface());
-                stroke_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 1.0 * s, theme::border());
-                if let Some(p) = tri.finish() {
-                    let mut paint = Paint::default();
-                    paint.set_color(theme::surface());
-                    paint.anti_alias = true;
-                    pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-                }
-                text.draw_centered(
+                draw_tooltip_pill(
                     pixmap,
-                    tip,
-                    tx + tw * 0.5,
-                    ty + th * 0.5 + fs * 0.35,
-                    fs,
-                    theme::text(),
-                    false,
+                    text,
+                    target_rect.x + target_rect.w * 0.5,
+                    bar_rect.y,
+                    bar_rect.h,
+                    screen_w,
+                    screen_h,
+                    s,
+                    hover_hit.tooltip(),
+                    true,
                 );
             }
         }

@@ -1,3 +1,4 @@
+use crate::apps::icons::IconCache;
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use tiny_skia::{
@@ -40,6 +41,13 @@ pub mod theme {
     }
     pub fn card_bg() -> Color {
         c(sys::current().bg, 255)
+    }
+    pub fn caption_pill_bg() -> Color {
+        if sys::current().is_light {
+            Color::from_rgba8(246, 247, 250, 224)
+        } else {
+            Color::from_rgba8(14, 16, 22, 208)
+        }
     }
     pub fn surface() -> Color {
         c(sys::current().surface, 240)
@@ -635,12 +643,20 @@ fn draw_pixmap_rounded_mode(
     let fits_inside = !cover || near_exact_cover || (draw_w <= w + 1.5 && draw_h <= h + 1.5);
 
     if fits_inside {
+        let (dest_x, dest_y, dest_w, dest_h) = if near_exact_cover {
+            (x, y, w, h)
+        } else {
+            (
+                x + (w - draw_w) * 0.5,
+                y + (h - draw_h) * 0.5,
+                draw_w,
+                draw_h,
+            )
+        };
         let transform = if near_exact_cover {
             Transform::from_scale(w / sw, h / sh).post_translate(x, y)
         } else {
-            let tx = x + (w - draw_w) * 0.5;
-            let ty = y + (h - draw_h) * 0.5;
-            Transform::from_scale(scale, scale).post_translate(tx, ty)
+            Transform::from_scale(scale, scale).post_translate(dest_x, dest_y)
         };
         let cr = r.min(w * 0.5).min(h * 0.5);
         let save_corners = cr > 0.5;
@@ -723,11 +739,15 @@ fn draw_pixmap_rounded_mode(
             }
         }
 
-        let paint = PixmapPaint {
-            quality,
-            ..PixmapPaint::default()
-        };
-        dst.draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
+        if quality == FilterQuality::Nearest {
+            blit_pixmap_nearest(dst, src, dest_x, dest_y, dest_w, dest_h);
+        } else {
+            let paint = PixmapPaint {
+                quality,
+                ..PixmapPaint::default()
+            };
+            dst.draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
+        }
 
         if save_corners {
             let stride = dw as usize * 4;
@@ -816,6 +836,64 @@ fn draw_pixmap_rounded_mode(
         Transform::identity(),
         None,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_pixmap_nearest(dst: &mut Pixmap, src: &Pixmap, tx: f32, ty: f32, dw_f: f32, dh_f: f32) {
+    let dst_w = dst.width() as i32;
+    let dst_h = dst.height() as i32;
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    if dst_w <= 0 || dst_h <= 0 || src_w == 0 || src_h == 0 || dw_f <= 0.5 || dh_f <= 0.5 {
+        return;
+    }
+    let x0 = (tx.floor() as i32).max(0);
+    let y0 = (ty.floor() as i32).max(0);
+    let x1 = ((tx + dw_f).ceil() as i32).min(dst_w);
+    let y1 = ((ty + dh_f).ceil() as i32).min(dst_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let step_x = (((src_w as f64) * 65536.0) / dw_f as f64).round() as u64;
+    let step_y = (((src_h as f64) * 65536.0) / dh_f as f64).round() as u64;
+    let base_sx = (((x0 as f32 + 0.5 - tx).max(0.0) as f64) * (step_x as f64)) as u64;
+    let x_map: Vec<usize> = (0..(x1 - x0) as usize)
+        .map(|i| (((base_sx + i as u64 * step_x) >> 16) as usize).min(src_w - 1))
+        .collect();
+
+    let src_px = src.pixels();
+    let dst_stride = dst_w as usize;
+    let x0_u = x0 as usize;
+    let span = x_map.len();
+    let dst_px = dst.pixels_mut();
+
+    for py in y0..y1 {
+        let sy_fp = (((py as f32 + 0.5 - ty).max(0.0) as f64) * (step_y as f64)) as u64;
+        let sy = ((sy_fp >> 16) as usize).min(src_h - 1);
+        let srow = &src_px[sy * src_w..(sy + 1) * src_w];
+        let drow =
+            &mut dst_px[py as usize * dst_stride + x0_u..py as usize * dst_stride + x0_u + span];
+        for (dp, &sx) in drow.iter_mut().zip(&x_map) {
+            let sp = srow[sx];
+            let a = sp.alpha() as u32;
+            if a == 255 {
+                *dp = sp;
+            } else if a > 0 {
+                let inv = 255 - a;
+                let out_a = (a + (dp.alpha() as u32 * inv + 127) / 255).min(255) as u8;
+                let r =
+                    (sp.red() as u32 + (dp.red() as u32 * inv + 127) / 255).min(out_a as u32) as u8;
+                let g = (sp.green() as u32 + (dp.green() as u32 * inv + 127) / 255)
+                    .min(out_a as u32) as u8;
+                let b = (sp.blue() as u32 + (dp.blue() as u32 * inv + 127) / 255).min(out_a as u32)
+                    as u8;
+                if let Some(blended) = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, out_a) {
+                    *dp = blended;
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,4 +1045,90 @@ pub fn draw_grid_dots_icon(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_icon_or_badge(
+    pixmap: &mut Pixmap,
+    icons: &mut IconCache,
+    text: &mut TextRenderer,
+    icon_name: Option<&str>,
+    fallback_label: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    icon_req: u32,
+) {
+    if let Some(name) = icon_name {
+        if let Some(pm) = icons.get(name, icon_req) {
+            draw_pixmap_fit(pixmap, pm, x, y, size, size);
+            return;
+        }
+    }
+    text.draw_fallback_badge(pixmap, x, y, size, fallback_label);
+}
+
+pub fn draw_context_menu_box(pixmap: &mut Pixmap, mx: f32, my: f32, mw: f32, mh: f32, s: f32) {
+    draw_shadow_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 4);
+    fill_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, theme::dock_bg());
+    stroke_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 1.0 * s, theme::border());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tooltip_pill(
+    pixmap: &mut Pixmap,
+    text: &mut TextRenderer,
+    anchor_x: f32,
+    bar_y: f32,
+    bar_h: f32,
+    screen_w: f32,
+    screen_h: f32,
+    s: f32,
+    label: &str,
+    prefer_below: bool,
+) {
+    let fs = 11.5 * s;
+    let tw = text.measure(label, fs, false) + 22.0 * s;
+    let th = 25.0 * s;
+    let tx = (anchor_x - tw * 0.5)
+        .max(6.0 * s)
+        .min((screen_w - tw - 6.0 * s).max(6.0 * s));
+    let below = prefer_below && bar_y + bar_h + 44.0 * s <= screen_h;
+    let ty = if below {
+        bar_y + bar_h + 10.0 * s
+    } else {
+        (bar_y - th - 10.0 * s).max(4.0 * s)
+    };
+    let tri_x = anchor_x.clamp(tx + 10.0 * s, tx + tw - 10.0 * s);
+
+    draw_shadow_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 2);
+    fill_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, theme::surface());
+    stroke_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 1.0 * s, theme::border());
+
+    let mut tri = PathBuilder::new();
+    if below {
+        tri.move_to(tri_x, ty - 5.5 * s);
+        tri.line_to(tri_x - 5.2 * s, ty + 0.5 * s);
+        tri.line_to(tri_x + 5.2 * s, ty + 0.5 * s);
+    } else {
+        tri.move_to(tri_x, ty + th + 5.0 * s);
+        tri.line_to(tri_x - 5.0 * s, ty + th - 0.5 * s);
+        tri.line_to(tri_x + 5.0 * s, ty + th - 0.5 * s);
+    }
+    tri.close();
+    if let Some(p) = tri.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(theme::surface());
+        paint.anti_alias = true;
+        pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    text.draw_centered(
+        pixmap,
+        label,
+        tx + tw * 0.5,
+        ty + th * 0.5 + fs * 0.35,
+        fs,
+        theme::text(),
+        false,
+    );
 }

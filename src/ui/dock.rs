@@ -2,8 +2,8 @@ use crate::apps::icons::IconCache;
 use crate::apps::AppRegistry;
 use crate::compositor::WindowInfo;
 use crate::ui::draw::{
-    draw_grid_dots_icon, draw_pixmap_fit, draw_shadow_rounded_rect, fill_rect, fill_rounded_rect,
-    stroke_rounded_rect, theme, TextRenderer,
+    draw_context_menu_box, draw_grid_dots_icon, draw_icon_or_badge, draw_shadow_rounded_rect,
+    draw_tooltip_pill, fill_rect, fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
 };
 use crate::ui::overview::RectF;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -512,15 +512,17 @@ impl DockState {
                 let ix = cx + (slot_w - icon_sz) * 0.5;
                 let iy = pill_y + 6.0 * s + lift;
                 let item = &self.items[idx];
-                if let Some(icon_name) = &item.icon_name {
-                    if let Some(pm) = icons.get(icon_name, icon_req) {
-                        draw_pixmap_fit(pixmap, pm, ix, iy, icon_sz, icon_sz);
-                    } else {
-                        text.draw_fallback_badge(pixmap, ix, iy, icon_sz, &item.name);
-                    }
-                } else {
-                    text.draw_fallback_badge(pixmap, ix, iy, icon_sz, &item.name);
-                }
+                draw_icon_or_badge(
+                    pixmap,
+                    icons,
+                    text,
+                    item.icon_name.as_deref(),
+                    &item.name,
+                    ix,
+                    iy,
+                    icon_sz,
+                    icon_req,
+                );
 
                 // Running indicator dot(s) below icon
                 let win_count = item.window_ids.len();
@@ -587,15 +589,17 @@ impl DockState {
             );
             let ix = float_cx - icon_sz * 0.5;
             let iy = pill_y;
-            if let Some(icon_name) = &item.icon_name {
-                if let Some(pm) = icons.get(icon_name, icon_req) {
-                    draw_pixmap_fit(pixmap, pm, ix, iy, icon_sz, icon_sz);
-                } else {
-                    text.draw_fallback_badge(pixmap, ix, iy, icon_sz, &item.name);
-                }
-            } else {
-                text.draw_fallback_badge(pixmap, ix, iy, icon_sz, &item.name);
-            }
+            draw_icon_or_badge(
+                pixmap,
+                icons,
+                text,
+                item.icon_name.as_deref(),
+                &item.name,
+                ix,
+                iy,
+                icon_sz,
+                icon_req,
+            );
         }
 
         if pinned_n > 0 || run_n > 0 {
@@ -699,9 +703,7 @@ impl DockState {
                     cm.rect = mrect;
                 }
 
-                draw_shadow_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 4);
-                fill_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, theme::dock_bg());
-                stroke_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 1.0 * s, theme::border());
+                draw_context_menu_box(pixmap, mx, my, mw, mh, s);
 
                 let fs = 12.5 * s;
                 for (ri, (label, hit, is_danger)) in rows.into_iter().enumerate() {
@@ -748,38 +750,8 @@ impl DockState {
                 }
             }
         } else if let Some((anchor_x, label)) = hovered_tip {
-            let fs = 11.5 * s;
-            let tw = text.measure(&label, fs, false) + 20.0 * s;
-            let th = 24.0 * s;
-            let tx = (anchor_x - tw * 0.5)
-                .max(6.0 * s)
-                .min((w - tw - 6.0 * s).max(6.0 * s));
-            let ty = (pill_y - th - 10.0 * s).max(4.0 * s);
-            let tri_x = anchor_x.clamp(tx + 10.0 * s, tx + tw - 10.0 * s);
-
-            draw_shadow_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 2);
-            fill_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, theme::surface());
-            stroke_rounded_rect(pixmap, tx, ty, tw, th, 8.0 * s, 1.0 * s, theme::border());
-
-            let mut tri = PathBuilder::new();
-            tri.move_to(tri_x, ty + th + 5.0 * s);
-            tri.line_to(tri_x - 5.0 * s, ty + th - 0.5 * s);
-            tri.line_to(tri_x + 5.0 * s, ty + th - 0.5 * s);
-            tri.close();
-            if let Some(p) = tri.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(theme::surface());
-                paint.anti_alias = true;
-                pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-            }
-            text.draw_centered(
-                pixmap,
-                &label,
-                tx + tw * 0.5,
-                ty + th * 0.5 + fs * 0.35,
-                fs,
-                theme::text(),
-                false,
+            draw_tooltip_pill(
+                pixmap, text, anchor_x, pill_y, pill_h, w, h, s, &label, false,
             );
         }
     }

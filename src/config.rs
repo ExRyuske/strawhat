@@ -30,7 +30,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             double_tap_ms: 450,
-            animation_ms: 170,
+            animation_ms: 125,
             zoom_step: 1.18,
             zoom_max: 6.0,
             screenshot_dir: None,
@@ -248,7 +248,7 @@ mod tests {
     fn default_config_sanity() {
         let cfg = Config::default();
         assert_eq!(cfg.double_tap_ms, 450);
-        assert_eq!(cfg.animation_ms, 170);
+        assert_eq!(cfg.animation_ms, 125);
         assert!(cfg.zoom_step > 1.0 && cfg.zoom_step < 2.0);
         assert!(cfg.zoom_max >= 2.0);
         assert!(cfg.show_notifications);
@@ -259,7 +259,7 @@ mod tests {
     fn partial_json_keeps_defaults() {
         let cfg: Config = serde_json::from_str(r#"{"double_tap_ms": 300}"#).unwrap();
         assert_eq!(cfg.double_tap_ms, 300);
-        assert_eq!(cfg.animation_ms, 170);
+        assert_eq!(cfg.animation_ms, 125);
         assert_eq!(cfg.zoom_max, 6.0);
         assert!(cfg.dock_autohide);
         assert!(cfg.hidden_apps.is_empty());

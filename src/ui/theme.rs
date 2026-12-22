@@ -2,10 +2,13 @@ use crate::config::home_dir;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemPalette {
@@ -54,8 +57,11 @@ struct RawColors {
     prefer_light: Option<bool>,
 }
 
+type HyprBorderCache = Option<(Instant, Option<(u8, u8, u8)>)>;
+
 static PALETTE: OnceLock<RwLock<SystemPalette>> = OnceLock::new();
 static LAST_MTIME: OnceLock<Mutex<Option<u128>>> = OnceLock::new();
+static LAST_HYPR_CHECK: OnceLock<Mutex<HyprBorderCache>> = OnceLock::new();
 
 fn palette_cell() -> &'static RwLock<SystemPalette> {
     PALETTE.get_or_init(|| RwLock::new(SystemPalette::default()))
@@ -63,6 +69,15 @@ fn palette_cell() -> &'static RwLock<SystemPalette> {
 
 fn mtime_cell() -> &'static Mutex<Option<u128>> {
     LAST_MTIME.get_or_init(|| Mutex::new(None))
+}
+
+fn hypr_check_cell() -> &'static Mutex<HyprBorderCache> {
+    LAST_HYPR_CHECK.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_theme_cache() {
+    *mtime_cell().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *hypr_check_cell().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn current() -> SystemPalette {
@@ -132,8 +147,17 @@ pub fn detect_palette(enabled: bool) -> SystemPalette {
         }
     }
 
+    if raw.accent.is_none() {
+        apply_qtct_accent_fallback(&cfg, &mut raw);
+    }
+
     if raw.accent.is_none() || raw.prefer_light.is_none() {
         apply_gsettings_fallback(&mut raw);
+    }
+
+    if let Some(border_rgb) = cached_hyprland_border_accent() {
+        raw.accent = Some(border_rgb);
+        raw.accent_fg = None;
     }
 
     derive_palette(raw)
@@ -155,6 +179,8 @@ fn theme_files_fingerprint() -> u128 {
         "gtk-3.0/gtk.css",
         "gtk-3.0/noctalia.css",
         "kdeglobals",
+        "qt6ct/qt6ct.conf",
+        "qt5ct/qt5ct.conf",
     ] {
         let p = cfg.join(rel);
         let stamp = fs::metadata(&p)
@@ -167,7 +193,174 @@ fn theme_files_fingerprint() -> u128 {
             .wrapping_mul(1099511628211)
             .wrapping_add(stamp ^ 0x9e37);
     }
+    if let Some((r, g, b)) = cached_hyprland_border_accent() {
+        let rgb = ((r as u128) << 16) | ((g as u128) << 8) | b as u128;
+        hash = hash.wrapping_mul(1099511628211).wrapping_add(rgb ^ 0x517c);
+    }
     hash
+}
+
+fn cached_hyprland_border_accent() -> Option<(u8, u8, u8)> {
+    let mut cell = hypr_check_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((when, val)) = *cell {
+        if when.elapsed() < Duration::from_secs(1) {
+            return val;
+        }
+    }
+    let val = detect_hyprland_border_accent();
+    *cell = Some((Instant::now(), val));
+    val
+}
+
+fn detect_hyprland_border_accent() -> Option<(u8, u8, u8)> {
+    let runtime = env::var("XDG_RUNTIME_DIR").ok()?;
+    let hypr_dir = PathBuf::from(runtime).join("hypr");
+    let sock_path = env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|sig| hypr_dir.join(sig).join(".socket.sock"))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+            for entry in fs::read_dir(&hypr_dir).ok()?.flatten() {
+                let sock = entry.path().join(".socket.sock");
+                if sock.exists() {
+                    if let Ok(meta) = entry.metadata() {
+                        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                            best = Some((mtime, sock));
+                        }
+                    }
+                }
+            }
+            best.map(|(_, p)| p)
+        })?;
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    stream
+        .write_all(b"j/getoption general:col.active_border")
+        .ok()?;
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).ok()?;
+    parse_hypr_border_accent(&buf)
+}
+
+fn parse_hypr_border_accent(json: &str) -> Option<(u8, u8, u8)> {
+    #[derive(serde::Deserialize)]
+    struct OptResp {
+        #[serde(default)]
+        gradient: Option<String>,
+        #[serde(default, rename = "str")]
+        str_val: Option<String>,
+        #[serde(default)]
+        int: Option<i64>,
+        #[serde(default)]
+        set: Option<bool>,
+    }
+    let opt: OptResp = serde_json::from_str(json).ok()?;
+    let mut candidates = Vec::new();
+    for src in [opt.gradient.as_deref(), opt.str_val.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        for tok in src.split_whitespace() {
+            if let Some(c) = parse_hypr_color_token(tok) {
+                candidates.push(c);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        if let Some(v) = opt.int {
+            if v != 0 {
+                let u = v as u32;
+                candidates.push(((u >> 16) as u8, (u >> 8) as u8, u as u8));
+            }
+        }
+    }
+    let is_unset = opt.set == Some(false);
+    for c in candidates {
+        let max_c = c.0.max(c.1).max(c.2);
+        let min_c = c.0.min(c.1).min(c.2);
+        let luma = rel_luma(c);
+        if max_c.saturating_sub(min_c) >= 16 && (0.10..=0.96).contains(&luma) {
+            return Some(c);
+        }
+        if is_unset {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_hypr_color_token(tok: &str) -> Option<(u8, u8, u8)> {
+    let t = tok.trim();
+    if t.ends_with("deg") {
+        return None;
+    }
+    if let Some(c) = parse_css_color(t) {
+        return Some(c);
+    }
+    let hex = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    if hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        // Hyprland uses AARRGGBB hex format in gradient strings
+        let r = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let g = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        let b = u8::from_str_radix(&hex[6..8], 16).ok()?;
+        return Some((r, g, b));
+    }
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return parse_hex_color(hex);
+    }
+    None
+}
+
+fn apply_qtct_accent_fallback(cfg: &Path, raw: &mut RawColors) {
+    for rel in ["qt6ct/qt6ct.conf", "qt5ct/qt5ct.conf"] {
+        let conf_path = cfg.join(rel);
+        let Ok(conf) = fs::read_to_string(&conf_path) else {
+            continue;
+        };
+        let Some(scheme_path) = conf.lines().find_map(|line| {
+            let t = line.trim();
+            t.strip_prefix("color_scheme_path=").map(str::trim)
+        }) else {
+            continue;
+        };
+        let sp = if scheme_path.is_empty() {
+            continue;
+        } else if Path::new(scheme_path).is_absolute() {
+            PathBuf::from(scheme_path)
+        } else {
+            cfg.join(scheme_path)
+        };
+        let Ok(scheme) = fs::read_to_string(&sp) else {
+            continue;
+        };
+        let mut in_section = false;
+        for line in scheme.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                in_section = t == "[ColorScheme]";
+                continue;
+            }
+            if !in_section {
+                continue;
+            }
+            if let Some(val) = t.strip_prefix("active_colors=") {
+                if let Some(entry) = val.split(',').nth(12) {
+                    if let Some(c) = parse_hypr_color_token(entry.trim().trim_start_matches('#')) {
+                        raw.accent = Some(c);
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn load_gtk_css_recursive(
@@ -630,5 +823,19 @@ BackgroundNormal=42,41,47
         assert!(pal.is_light);
         assert!(pal.surface_hover.0 < pal.surface.0);
         assert_eq!(pal.accent_fg, (255, 255, 255));
+    }
+
+    #[test]
+    fn parses_hyprland_border_accent_gradient_and_ignores_gray() {
+        let grad = r#"{"option":"general:col.active_border","gradient":"ff82dccc ff007d6f 45deg","set":true}"#;
+        assert_eq!(parse_hypr_border_accent(grad), Some((0x82, 0xdc, 0xcc)));
+
+        let single =
+            r#"{"option":"general:col.active_border","gradient":"ff26a269 0deg","set":true}"#;
+        assert_eq!(parse_hypr_border_accent(single), Some((0x26, 0xa2, 0x69)));
+
+        let gray =
+            r#"{"option":"general:col.active_border","gradient":"ff595959 0deg","set":false}"#;
+        assert_eq!(parse_hypr_border_accent(gray), None);
     }
 }

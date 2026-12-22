@@ -6,6 +6,7 @@ use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 pub struct IconCache {
     cache: HashMap<(String, u32), Option<Pixmap>>,
+    path_cache: HashMap<(String, bool), Option<PathBuf>>,
     search_roots: Vec<PathBuf>,
 }
 
@@ -13,6 +14,7 @@ impl IconCache {
     pub fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            path_cache: HashMap::new(),
             search_roots: build_icon_roots(),
         }
     }
@@ -20,9 +22,15 @@ impl IconCache {
     pub fn get(&mut self, icon_name: &str, size: u32) -> Option<&Pixmap> {
         let key = (icon_name.to_string(), size);
         if !self.cache.contains_key(&key) {
-            let loaded = self
-                .resolve_path(icon_name, size)
-                .and_then(|p| load_icon_pixmap(&p, size));
+            let path_key = (icon_name.to_string(), size >= 48);
+            let path = if let Some(cached) = self.path_cache.get(&path_key) {
+                cached.clone()
+            } else {
+                let resolved = self.resolve_path(icon_name, size);
+                self.path_cache.insert(path_key, resolved.clone());
+                resolved
+            };
+            let loaded = path.and_then(|p| load_icon_pixmap(&p, size));
             self.cache.insert(key.clone(), loaded);
         }
         self.cache.get(&key).and_then(Option::as_ref)
@@ -140,7 +148,10 @@ fn build_icon_roots() -> Vec<PathBuf> {
             }
         }
     }
-    roots.push(PathBuf::from("/usr/share/pixmaps"));
+    let pixmaps = PathBuf::from("/usr/share/pixmaps");
+    if pixmaps.is_dir() {
+        roots.push(pixmaps);
+    }
     roots
 }
 

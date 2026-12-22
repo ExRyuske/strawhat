@@ -129,21 +129,6 @@ impl DoubleBuffer {
         self.in_use = [false, false];
     }
 
-    pub fn acquire<D>(
-        &mut self,
-        shm: &wl_shm::WlShm,
-        qh: &QueueHandle<D>,
-        width: u32,
-        height: u32,
-    ) -> Result<(usize, &mut ShmBuffer), String>
-    where
-        D: Dispatch<wl_shm_pool::WlShmPool, ()>
-            + Dispatch<wl_buffer::WlBuffer, BufferSlot>
-            + 'static,
-    {
-        self.acquire_with(shm, qh, width, height, BufferSlot::Overlay)
-    }
-
     pub fn acquire_with<D, F>(
         &mut self,
         shm: &wl_shm::WlShm,

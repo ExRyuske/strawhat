@@ -146,6 +146,10 @@ impl WindowManagerState {
         id: &str,
     ) -> Result<String, String> {
         let win = backend.windows().into_iter().find(|w| w.id == id);
+        if win.as_ref().map(|w| w.minimized).unwrap_or(false) {
+            backend.hide_special_minimized();
+            return Ok("already-minimized".to_string());
+        }
         let origin = win
             .as_ref()
             .filter(|w| !w.workspace_id.is_empty() && !w.minimized)

@@ -41,6 +41,9 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
         }
         "apps" => send_and_print(&IpcCommand::OpenApps),
         "switcher" => {
+            if args.get(1).map(String::as_str) == Some("click") {
+                return send_and_print(&IpcCommand::SwitcherClick);
+            }
             let mut reverse = false;
             let mut hold = false;
             for arg in &args[1..] {
@@ -50,7 +53,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
                     "--hold" => hold = true,
                     other => {
                         return Err(format!(
-                            "usage: strawhat switcher [next|prev] [--hold] (got '{other}')"
+                            "usage: strawhat switcher [next|prev] [--hold] | click (got '{other}')"
                         ));
                     }
                 }

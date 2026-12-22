@@ -4,9 +4,10 @@ use crate::compositor::{WindowInfo, WorkspaceInfo};
 use crate::ui::dock::{DockHit, DockState};
 use crate::ui::draw::{
     crop_and_tint_wallpaper, downscale_blur_pixmap, downscale_to_max_dim, draw_close_icon,
-    draw_pixmap_contain_rounded, draw_pixmap_contain_rounded_fast, draw_pixmap_cover_rounded,
-    draw_pixmap_cover_rounded_fast, draw_pixmap_fit, draw_search_icon, draw_shadow_rounded_rect,
-    fill_rect, fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
+    draw_context_menu_box, draw_icon_or_badge, draw_pixmap_contain_rounded,
+    draw_pixmap_contain_rounded_fast, draw_pixmap_cover_rounded, draw_pixmap_cover_rounded_fast,
+    draw_search_icon, draw_shadow_rounded_rect, fill_rect, fill_rounded_rect, stroke_rounded_rect,
+    theme, TextRenderer,
 };
 use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 
@@ -284,6 +285,16 @@ impl OverviewState {
         self.workspaces.get(self.selected_ws_idx)
     }
 
+    pub fn workspace_window_count(&self, ws_idx: usize) -> usize {
+        let Some(ws) = self.workspaces.get(ws_idx) else {
+            return 0;
+        };
+        self.windows
+            .iter()
+            .filter(|w| w.display_ws_id == ws.id)
+            .count()
+    }
+
     pub fn windows_in_workspace(&self, ws_idx: usize) -> Vec<usize> {
         let Some(ws) = self.workspaces.get(ws_idx) else {
             return Vec::new();
@@ -399,26 +410,26 @@ impl OverviewState {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
         let s = scale.max(1.0);
-        let ease = ease_out_cubic(self.anim_progress.clamp(0.0, 1.0));
+        let ease = ease_out_quart(self.anim_progress.clamp(0.0, 1.0));
 
         // 1. Ensure cached ambient backdrop tint matches current output size
         self.ensure_bg_cache(pixmap.width(), pixmap.height());
 
         // Compute top search bar & body bounds upfront
-        let top_pad = 18.0 * s;
+        let top_pad = 14.0 * s;
         let search_w = (w * 0.36).clamp(320.0 * s, 490.0 * s);
         let search_h = 40.0 * s;
         let search_x = (w - search_w) * 0.5;
-        let search_y = top_pad - (1.0 - ease) * 14.0 * s;
+        let search_y = top_pad - (1.0 - ease) * 10.0 * s;
         let search_rect = RectF {
             x: search_x,
             y: search_y,
             w: search_w,
             h: search_h,
         };
-        let settled_body_top = top_pad + search_h + 14.0 * s;
-        let body_top = search_y + search_h + 14.0 * s;
-        let body_bottom = h - 80.0 * s;
+        let settled_body_top = top_pad + search_h + 10.0 * s;
+        let body_top = search_y + search_h + 10.0 * s;
+        let body_bottom = h - 76.0 * s;
 
         // 2. Main Body (uses steady-state stage cache for Overview so hover/caret/drag & open zoom stay fast at 3440x1440)
         if !self.search_query.trim().is_empty() {
@@ -497,7 +508,7 @@ impl OverviewState {
                             self.render_gnome_overview_dynamic(pixmap, s, true);
                         } else {
                             if let Some(stage) = &self.cached_stage {
-                                let anim_scale = 0.94 + 0.06 * ease;
+                                let anim_scale = 0.955 + 0.045 * ease;
                                 blit_scaled_center_nearest(
                                     pixmap,
                                     self.cached_bg.as_ref(),
@@ -784,10 +795,10 @@ impl OverviewState {
         out_win_overlays: &mut Vec<CachedWindowOverlay>,
     ) {
         // A. Top GNOME Workspace Minimap Strip (when >= 2 workspaces)
-        let mut carousel_top = top_y + 8.0 * s;
+        let mut carousel_top = top_y + 4.0 * s;
         if self.workspaces.len() >= 2 {
-            let strip_h = 74.0 * s;
-            let thumb_h = 64.0 * s;
+            let strip_h = 66.0 * s;
+            let thumb_h = 58.0 * s;
             let thumb_w = (thumb_h * self.monitor_aspect)
                 .round()
                 .clamp(88.0 * s, 168.0 * s);
@@ -951,7 +962,7 @@ impl OverviewState {
                 });
                 out_hits.push((trect, HitTarget::WorkspaceThumb(ws_idx)));
             }
-            carousel_top = top_y + strip_h + 18.0 * s;
+            carousel_top = top_y + strip_h + 10.0 * s;
         }
 
         // B. Main GNOME Horizontal Workspace Carousel
@@ -966,7 +977,7 @@ impl OverviewState {
             self.workspaces.len(),
             self.carousel_pos,
             self.monitor_aspect,
-            28.0 * s,
+            18.0 * s,
         );
 
         // Draw non-center peeking cards first so center card renders cleanly on top
@@ -975,7 +986,7 @@ impl OverviewState {
 
         for slot in ordered {
             let ws_idx = slot.ws_idx;
-            let anim_scale = 0.94 + 0.06 * ease;
+            let anim_scale = 0.955 + 0.045 * ease;
             let cw = slot.rect.w * anim_scale;
             let ch = slot.rect.h * anim_scale;
             let card = RectF {
@@ -989,24 +1000,26 @@ impl OverviewState {
             // Desktop card shadow + pre-tinted wallpaper background
             let ws_shadow_layers = if fast {
                 if slot.is_center {
-                    2
-                } else {
                     1
+                } else {
+                    0
                 }
             } else if slot.is_center {
                 5
             } else {
                 3
             };
-            draw_shadow_rounded_rect(
-                pixmap,
-                card.x,
-                card.y,
-                card.w,
-                card.h,
-                radius,
-                ws_shadow_layers,
-            );
+            if ws_shadow_layers > 0 {
+                draw_shadow_rounded_rect(
+                    pixmap,
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    radius,
+                    ws_shadow_layers,
+                );
+            }
             let wall = if slot.is_center {
                 self.wall_center.as_ref()
             } else {
@@ -1041,7 +1054,7 @@ impl OverviewState {
             if !ws_wins.is_empty() {
                 let pad_x = 18.0 * s * slot.scale;
                 let pad_top = 18.0 * s * slot.scale;
-                let pad_bot = 34.0 * s * slot.scale;
+                let pad_bot = 36.0 * s * slot.scale;
                 let inner = RectF {
                     x: card.x + pad_x,
                     y: card.y + pad_top,
@@ -1053,7 +1066,7 @@ impl OverviewState {
                     inner,
                     &ratios,
                     16.0 * s * slot.scale,
-                    32.0 * s * slot.scale,
+                    36.0 * s * slot.scale,
                 );
 
                 for (pos, (&wi, wrect)) in ws_wins.iter().zip(rects.iter()).enumerate() {
@@ -1061,15 +1074,9 @@ impl OverviewState {
                     let is_dragged = dragged_idx == Some(wi);
                     let wrad = 9.0 * s * slot.scale;
 
-                    if !is_dragged {
+                    if !is_dragged && !fast {
                         draw_shadow_rounded_rect(
-                            pixmap,
-                            wrect.x,
-                            wrect.y,
-                            wrect.w,
-                            wrect.h,
-                            wrad,
-                            if fast { 1 } else { 3 },
+                            pixmap, wrect.x, wrect.y, wrect.w, wrect.h, wrad, 3,
                         );
                     }
                     if let Some(thumb) = &win.thumbnail {
@@ -1130,57 +1137,76 @@ impl OverviewState {
                             let isz = (wrect.w.min(wrect.h) * 0.34).clamp(28.0 * s, 64.0 * s);
                             let ix = wrect.x + (wrect.w - isz) * 0.5;
                             let iy = wrect.y + (wrect.h - isz) * 0.5;
-                            if let Some(icon_name) = &win.icon_name {
-                                if let Some(pm) =
-                                    icons.get(icon_name, (isz.ceil() as u32).clamp(32, 192))
-                                {
-                                    draw_pixmap_fit(pixmap, pm, ix, iy, isz, isz);
-                                } else {
-                                    text.draw_fallback_badge(pixmap, ix, iy, isz, &win.info.app_id);
-                                }
-                            } else {
-                                text.draw_fallback_badge(pixmap, ix, iy, isz, &win.info.app_id);
-                            }
+                            draw_icon_or_badge(
+                                pixmap,
+                                icons,
+                                text,
+                                win.icon_name.as_deref(),
+                                &win.info.app_id,
+                                ix,
+                                iy,
+                                isz,
+                                (isz.ceil() as u32).clamp(32, 192),
+                            );
                         }
                     }
 
-                    // Caption below window thumbnail
-                    let cap_y = wrect.y + wrect.h + 6.0 * s * slot.scale;
-                    let isz = 17.0 * s * slot.scale.max(0.8);
-                    if let Some(icon_name) = &win.icon_name {
-                        if let Some(pm) = icons.get(icon_name, (isz.ceil() as u32).clamp(32, 192)) {
-                            draw_pixmap_fit(pixmap, pm, wrect.x + 2.0 * s, cap_y, isz, isz);
-                        } else {
-                            text.draw_fallback_badge(
-                                pixmap,
-                                wrect.x + 2.0 * s,
-                                cap_y,
-                                isz,
-                                &win.info.app_id,
-                            );
-                        }
-                    } else {
-                        text.draw_fallback_badge(
+                    // Caption pill below window thumbnail (stays legible over any wallpaper)
+                    let sc = slot.scale.max(0.84);
+                    let cap_h = 26.0 * s * sc;
+                    let isz = 16.0 * s * sc;
+                    let cfs = 12.0 * s * slot.scale.max(0.85);
+                    let pad_h = 9.0 * s * sc;
+                    let max_tw = (wrect.w - isz - pad_h * 2.0 - 7.0 * s).max(24.0);
+                    let disp = text.ellipsize(&win.info.title, max_tw, cfs, false);
+                    let tw = text.measure(&disp, cfs, false);
+                    let pill_w = (isz + 6.0 * s + tw + pad_h * 2.0).min(wrect.w);
+                    let pill_x = wrect.x + (wrect.w - pill_w) * 0.5;
+                    let pill_y = wrect.y + wrect.h + 5.0 * s * slot.scale;
+                    fill_rounded_rect(
+                        pixmap,
+                        pill_x,
+                        pill_y,
+                        pill_w,
+                        cap_h,
+                        cap_h * 0.5,
+                        theme::caption_pill_bg(),
+                    );
+                    if !fast {
+                        stroke_rounded_rect(
                             pixmap,
-                            wrect.x + 2.0 * s,
-                            cap_y,
-                            isz,
-                            &win.info.app_id,
+                            pill_x,
+                            pill_y,
+                            pill_w,
+                            cap_h,
+                            cap_h * 0.5,
+                            1.0 * s,
+                            theme::border_subtle(),
                         );
                     }
-                    let cfs = 11.5 * s * slot.scale.max(0.82);
-                    let max_tw = (wrect.w - isz - 10.0 * s).max(24.0);
-                    let disp = text.ellipsize(&win.info.title, max_tw, cfs, false);
+                    let ix = pill_x + pad_h;
+                    let iy = pill_y + (cap_h - isz) * 0.5;
+                    draw_icon_or_badge(
+                        pixmap,
+                        icons,
+                        text,
+                        win.icon_name.as_deref(),
+                        &win.info.app_id,
+                        ix,
+                        iy,
+                        isz,
+                        (isz.ceil() as u32).clamp(32, 192),
+                    );
                     text.draw(
                         pixmap,
                         &disp,
-                        wrect.x + isz + 7.0 * s,
-                        cap_y + isz * 0.72,
+                        ix + isz + 6.0 * s,
+                        pill_y + cap_h * 0.5 + cfs * 0.34,
                         cfs,
                         if slot.is_center {
                             theme::text()
                         } else {
-                            Color::from_rgba8(210, 215, 228, 215)
+                            Color::from_rgba8(226, 230, 240, 235)
                         },
                         false,
                     );
@@ -1192,7 +1218,7 @@ impl OverviewState {
                                 x: wrect.x,
                                 y: wrect.y,
                                 w: wrect.w,
-                                h: wrect.h + 26.0 * s * slot.scale,
+                                h: wrect.h + cap_h + 7.0 * s * slot.scale,
                             },
                             HitTarget::WindowCard(wi),
                         ));
@@ -1316,7 +1342,7 @@ impl OverviewState {
         }
 
         // 3. Window highlight rings + hover close button (centered workspace only)
-        let center_count = self.windows_in_workspace(self.selected_ws_idx).len();
+        let center_count = self.workspace_window_count(self.selected_ws_idx);
         let sel = if center_count > 0 {
             self.selected_index.min(center_count - 1)
         } else {
@@ -1599,15 +1625,17 @@ impl OverviewState {
                     );
                 }
             }
-            if let Some(icon_name) = &app.icon {
-                if let Some(pm) = icons.get(icon_name, icon_req) {
-                    draw_pixmap_fit(pixmap, pm, ix, iy, icon_sz, icon_sz);
-                } else {
-                    text.draw_fallback_badge(pixmap, ix, iy, icon_sz, &app.name);
-                }
-            } else {
-                text.draw_fallback_badge(pixmap, ix, iy, icon_sz, &app.name);
-            }
+            draw_icon_or_badge(
+                pixmap,
+                icons,
+                text,
+                app.icon.as_deref(),
+                &app.name,
+                ix,
+                iy,
+                icon_sz,
+                icon_req,
+            );
 
             let lines = text.wrap_two_lines(&app.name, tile_w - 14.0 * s, 12.0 * s, false);
             for (li, line) in lines.iter().enumerate() {
@@ -1671,15 +1699,17 @@ impl OverviewState {
                 for (mi, (_, happ)) in hidden_entries.iter().take(4).enumerate() {
                     let mx = fx + 6.0 * s + (mi % 2) as f32 * (mini_sz + 6.0 * s);
                     let my = fy + 6.0 * s + (mi / 2) as f32 * (mini_sz + 6.0 * s);
-                    if let Some(icon_name) = &happ.icon {
-                        if let Some(pm) = icons.get(icon_name, mini_req) {
-                            draw_pixmap_fit(pixmap, pm, mx, my, mini_sz, mini_sz);
-                        } else {
-                            text.draw_fallback_badge(pixmap, mx, my, mini_sz, &happ.name);
-                        }
-                    } else {
-                        text.draw_fallback_badge(pixmap, mx, my, mini_sz, &happ.name);
-                    }
+                    draw_icon_or_badge(
+                        pixmap,
+                        icons,
+                        text,
+                        happ.icon.as_deref(),
+                        &happ.name,
+                        mx,
+                        my,
+                        mini_sz,
+                        mini_req,
+                    );
                 }
                 let flbl = format!("Скрытые ({})", hidden_entries.len());
                 text.draw_centered(
@@ -1742,9 +1772,7 @@ impl OverviewState {
             let my = menu
                 .anchor_y
                 .clamp(8.0 * s, (ph - mh - 8.0 * s).max(8.0 * s));
-            draw_shadow_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 4);
-            fill_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, theme::dock_bg());
-            stroke_rounded_rect(pixmap, mx, my, mw, mh, 12.0 * s, 1.0 * s, theme::border());
+            draw_context_menu_box(pixmap, mx, my, mw, mh, s);
             let fs = 12.5 * s;
             for (ri, (lbl, target)) in rows.into_iter().enumerate() {
                 let ry = my + pad_y + ri as f32 * row_h;
@@ -1887,34 +1915,17 @@ impl OverviewState {
                     );
                 }
                 let icon_sz = 32.0 * s;
-                if let Some(icon_name) = &win.icon_name {
-                    if let Some(pm) = icons.get(icon_name, 48) {
-                        draw_pixmap_fit(
-                            pixmap,
-                            pm,
-                            rect.x + 12.0 * s,
-                            rect.y + 11.0 * s,
-                            icon_sz,
-                            icon_sz,
-                        );
-                    } else {
-                        text.draw_fallback_badge(
-                            pixmap,
-                            rect.x + 12.0 * s,
-                            rect.y + 11.0 * s,
-                            icon_sz,
-                            &win.info.app_id,
-                        );
-                    }
-                } else {
-                    text.draw_fallback_badge(
-                        pixmap,
-                        rect.x + 12.0 * s,
-                        rect.y + 11.0 * s,
-                        icon_sz,
-                        &win.info.app_id,
-                    );
-                }
+                draw_icon_or_badge(
+                    pixmap,
+                    icons,
+                    text,
+                    win.icon_name.as_deref(),
+                    &win.info.app_id,
+                    rect.x + 12.0 * s,
+                    rect.y + 11.0 * s,
+                    icon_sz,
+                    48,
+                );
                 let title = text.ellipsize(&win.info.title, col_w - 150.0 * s, 14.0 * s, true);
                 text.draw(
                     pixmap,
@@ -1997,34 +2008,17 @@ impl OverviewState {
                     );
                 }
                 let icon_sz = 34.0 * s;
-                if let Some(icon_name) = &app.icon {
-                    if let Some(pm) = icons.get(icon_name, 48) {
-                        draw_pixmap_fit(
-                            pixmap,
-                            pm,
-                            rect.x + 12.0 * s,
-                            rect.y + 10.0 * s,
-                            icon_sz,
-                            icon_sz,
-                        );
-                    } else {
-                        text.draw_fallback_badge(
-                            pixmap,
-                            rect.x + 12.0 * s,
-                            rect.y + 10.0 * s,
-                            icon_sz,
-                            &app.name,
-                        );
-                    }
-                } else {
-                    text.draw_fallback_badge(
-                        pixmap,
-                        rect.x + 12.0 * s,
-                        rect.y + 10.0 * s,
-                        icon_sz,
-                        &app.name,
-                    );
-                }
+                draw_icon_or_badge(
+                    pixmap,
+                    icons,
+                    text,
+                    app.icon.as_deref(),
+                    &app.name,
+                    rect.x + 12.0 * s,
+                    rect.y + 10.0 * s,
+                    icon_sz,
+                    48,
+                );
                 let name = text.ellipsize(&app.name, col_w - 84.0 * s, 14.0 * s, true);
                 text.draw(
                     pixmap,
@@ -2072,11 +2066,11 @@ pub fn layout_workspace_carousel(
     }
     let ar = monitor_aspect.clamp(1.1, 2.6);
     // Keep center workspace big & crisp while leaving room on BOTH sides for peeking neighbors!
-    let max_h = (stage.h * 0.90).max(160.0);
+    let max_h = (stage.h * 0.96).max(160.0);
     let max_w = if ws_count > 1 {
-        stage.w * 0.64
+        stage.w * 0.74
     } else {
-        stage.w * 0.80
+        stage.w * 0.86
     };
     let mut center_h = max_h;
     let mut center_w = center_h * ar;
@@ -2085,7 +2079,7 @@ pub fn layout_workspace_carousel(
         center_h = center_w / ar;
     }
 
-    let neighbor_scale = 0.84f32;
+    let neighbor_scale = 0.86f32;
     let stage_cx = stage.x + stage.w * 0.5;
     let stage_cy = stage.y + stage.h * 0.5;
 
@@ -2174,6 +2168,16 @@ pub fn layout_window_grid(
 pub fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t;
     1.0 - inv * inv * inv
+}
+
+pub fn ease_out_quart(t: f32) -> f32 {
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv * inv
+}
+
+pub fn ease_out_quint(t: f32) -> f32 {
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv * inv * inv
 }
 
 fn aspect_matches(pm: &Pixmap, rect: &RectF) -> bool {
