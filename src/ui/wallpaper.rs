@@ -1,7 +1,7 @@
 use crate::config::{expand_tilde, home_dir};
 use crate::ui::draw::{crop_and_tint_wallpaper, downscale_blur_pixmap};
+use crate::wallpaper_engine;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
@@ -27,6 +27,7 @@ pub struct WallpaperCache {
     wall_gen: u64,
     last_resolve_check: Option<Instant>,
     configured_path: Option<PathBuf>,
+    wpe_bg_hint: Option<String>,
 }
 
 impl WallpaperCache {
@@ -42,6 +43,7 @@ impl WallpaperCache {
             wall_gen: 0,
             last_resolve_check: None,
             configured_path,
+            wpe_bg_hint: None,
         }
     }
 
@@ -49,11 +51,32 @@ impl WallpaperCache {
         self.wall_gen
     }
 
+    pub fn set_wpe_bg(&mut self, bg: Option<String>) {
+        if self.wpe_bg_hint != bg {
+            self.wpe_bg_hint = bg;
+            self.invalidate();
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.cached_path = None;
+        self.cached_mtime = None;
+        self.cached_pixmap = None;
+        self.cached_aspect_milli = 0;
+        self.cached_center = None;
+        self.cached_dim = None;
+        self.cached_blur = None;
+        self.last_resolve_check = None;
+        self.wall_gen = self.wall_gen.wrapping_add(1);
+    }
+
     pub fn prewarm_assets(
         configured_path: Option<PathBuf>,
+        wpe_bg_hint: Option<String>,
         aspect: f32,
     ) -> Option<PrewarmedWallpaper> {
         let mut tmp = Self::new(configured_path);
+        tmp.wpe_bg_hint = wpe_bg_hint;
         let (blur, center, dim) = tmp.get_overview_assets(aspect);
         Some(PrewarmedWallpaper {
             path: tmp.cached_path?,
@@ -82,7 +105,7 @@ impl WallpaperCache {
         if self.cached_path.is_some()
             && self
                 .last_resolve_check
-                .map(|t| t.elapsed() < Duration::from_secs(5))
+                .map(|t| t.elapsed() < Duration::from_secs(3))
                 .unwrap_or(false)
         {
             return self.cached_pixmap.clone();
@@ -93,7 +116,7 @@ impl WallpaperCache {
         if self.cached_path.as_deref() == Some(path.as_path()) && self.cached_mtime == mtime {
             return self.cached_pixmap.clone();
         }
-        let pm = load_and_scale_png(&path, 960, 600);
+        let pm = load_and_scale_image(&path, 960, 600);
         self.cached_path = Some(path);
         self.cached_mtime = mtime;
         self.cached_pixmap = pm.clone();
@@ -142,15 +165,28 @@ impl WallpaperCache {
     }
 
     fn resolve_wallpaper_path(&self) -> Option<PathBuf> {
+        // 1. Explicitly configured static wallpaper
         if let Some(cfg) = &self.configured_path {
             let p = expand_tilde(cfg);
-            if p.is_file() {
+            if p.is_file() && wallpaper_engine::is_supported_image(&p) {
                 return Some(p);
             }
         }
+
+        // 2. Active Wallpaper Engine (running process or configured bg hint)
+        let wpe_ref =
+            wallpaper_engine::detect_running_bg(None).or_else(|| self.wpe_bg_hint.clone());
+        if let Some(bg) = wpe_ref {
+            if let Some(item) = wallpaper_engine::find_item(&bg) {
+                if let Some(p) = wallpaper_engine::resolve_preview_for_item(&item) {
+                    return Some(p);
+                }
+            }
+        }
+
         let home = home_dir();
 
-        // 1. Noctalia log (latest wallpaper path)
+        // 3. Noctalia log (latest wallpaper path)
         if let Some(p) = scan_noctalia_log(&home.join(".cache/noctalia/noctalia.log")) {
             if p.is_file() {
                 return Some(p);
@@ -161,21 +197,28 @@ impl WallpaperCache {
             return Some(noct_default);
         }
 
-        // 2. Hyprpaper config
+        // 4. swww / awww cache
+        for cache_name in ["swww", "awww"] {
+            if let Some(p) = scan_swww_cache(&home.join(".cache").join(cache_name)) {
+                return Some(p);
+            }
+        }
+
+        // 5. Hyprpaper config
         if let Some(p) = scan_key_val_path(&home.join(".config/hypr/hyprpaper.conf"), "wallpaper") {
             if p.is_file() {
                 return Some(p);
             }
         }
 
-        // 3. Waypaper config
+        // 6. Waypaper config
         if let Some(p) = scan_key_val_path(&home.join(".config/waypaper/config.ini"), "wallpaper") {
             if p.is_file() {
                 return Some(p);
             }
         }
 
-        // 4. Generic Hyprland bundled wallpaper fallback
+        // 7. Generic Hyprland bundled wallpaper fallback
         let hypr_wall = PathBuf::from("/usr/share/hypr/wall0.png");
         if hypr_wall.is_file() {
             return Some(hypr_wall);
@@ -197,8 +240,33 @@ fn scan_noctalia_log(log_path: &Path) -> Option<PathBuf> {
                 .next()
                 .unwrap_or("")
                 .trim();
-            if raw.to_ascii_lowercase().ends_with(".png") {
-                return Some(PathBuf::from(raw));
+            let pb = PathBuf::from(raw);
+            if wallpaper_engine::is_supported_image(&pb) {
+                return Some(pb);
+            }
+        }
+    }
+    None
+}
+
+fn scan_swww_cache(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&p) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cand = PathBuf::from(trimmed);
+            if cand.is_file() && wallpaper_engine::is_supported_image(&cand) {
+                return Some(cand);
             }
         }
     }
@@ -218,12 +286,7 @@ fn scan_key_val_path(path: &Path, key: &str) -> Option<PathBuf> {
                 // hyprpaper uses "monitor,path"
                 let candidate = raw.rsplit(',').next().unwrap_or(raw).trim();
                 let expanded = expand_tilde(&PathBuf::from(candidate));
-                if expanded
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("png"))
-                    .unwrap_or(false)
-                {
+                if wallpaper_engine::is_supported_image(&expanded) {
                     return Some(expanded);
                 }
             }
@@ -232,64 +295,40 @@ fn scan_key_val_path(path: &Path, key: &str) -> Option<PathBuf> {
     None
 }
 
-fn load_and_scale_png(path: &Path, max_w: u32, max_h: u32) -> Option<Pixmap> {
-    let data = fs::read(path).ok()?;
-    let mut decoder = png::Decoder::new(Cursor::new(&data));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let bytes = &buf[..info.buffer_size()];
-    let sw = info.width;
-    let sh = info.height;
+pub fn load_and_scale_image(path: &Path, max_w: u32, max_h: u32) -> Option<Pixmap> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    let rgba = decoded.to_rgba8();
+    let sw = rgba.width();
+    let sh = rgba.height();
     if sw == 0 || sh == 0 {
         return None;
     }
 
-    // Subsample directly during Pixmap build if image is huge (e.g., 4K wallpaper)
-    let step = ((sw / max_w).max(sh / max_h)).max(1) as usize;
+    let step = ((sw / max_w.max(1)).max(sh / max_h.max(1))).max(1) as usize;
     let tw = ((sw as usize) / step).max(1) as u32;
     let th = ((sh as usize) / step).max(1) as u32;
 
     let mut small = Pixmap::new(tw, th)?;
+    let bytes = rgba.as_raw();
     let out = small.data_mut();
     let sw_u = sw as usize;
 
-    match info.color_type {
-        png::ColorType::Rgba => {
-            for y in 0..th as usize {
-                let sy = (y * step).min(sh as usize - 1);
-                for x in 0..tw as usize {
-                    let sx = (x * step).min(sw_u - 1);
-                    let si = (sy * sw_u + sx) * 4;
-                    let di = (y * tw as usize + x) * 4;
-                    if si + 3 < bytes.len() {
-                        let a = bytes[si + 3] as u16;
-                        out[di] = ((bytes[si] as u16 * a + 127) / 255) as u8;
-                        out[di + 1] = ((bytes[si + 1] as u16 * a + 127) / 255) as u8;
-                        out[di + 2] = ((bytes[si + 2] as u16 * a + 127) / 255) as u8;
-                        out[di + 3] = a as u8;
-                    }
-                }
-            }
+    for y in 0..th as usize {
+        let sy = (y * step).min(sh as usize - 1);
+        for x in 0..tw as usize {
+            let sx = (x * step).min(sw_u - 1);
+            let si = (sy * sw_u + sx) * 4;
+            let di = (y * tw as usize + x) * 4;
+            let a = bytes[si + 3] as u16;
+            out[di] = ((bytes[si] as u16 * a + 127) / 255) as u8;
+            out[di + 1] = ((bytes[si + 1] as u16 * a + 127) / 255) as u8;
+            out[di + 2] = ((bytes[si + 2] as u16 * a + 127) / 255) as u8;
+            out[di + 3] = a as u8;
         }
-        png::ColorType::Rgb => {
-            for y in 0..th as usize {
-                let sy = (y * step).min(sh as usize - 1);
-                for x in 0..tw as usize {
-                    let sx = (x * step).min(sw_u - 1);
-                    let si = (sy * sw_u + sx) * 3;
-                    let di = (y * tw as usize + x) * 4;
-                    if si + 2 < bytes.len() {
-                        out[di] = bytes[si];
-                        out[di + 1] = bytes[si + 1];
-                        out[di + 2] = bytes[si + 2];
-                        out[di + 3] = 255;
-                    }
-                }
-            }
-        }
-        _ => return None,
     }
 
     let scale = (max_w as f32 / tw as f32)

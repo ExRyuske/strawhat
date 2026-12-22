@@ -217,6 +217,28 @@ impl ShortcutsConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WallpaperEngineConfig {
+    pub enabled: bool,
+    pub bg: String,
+    pub fps: u32,
+    pub silent: bool,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for WallpaperEngineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bg: String::new(),
+            fps: 30,
+            silent: true,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -241,6 +263,7 @@ pub struct Config {
     pub opaque_windows: bool,
     pub focus_on_activate: bool,
     pub language: String,
+    pub wallpaper_engine: WallpaperEngineConfig,
     pub shortcuts: ShortcutsConfig,
 }
 
@@ -268,6 +291,7 @@ impl Default for Config {
             opaque_windows: true,
             focus_on_activate: true,
             language: "auto".to_string(),
+            wallpaper_engine: WallpaperEngineConfig::default(),
             shortcuts: ShortcutsConfig::default(),
         }
     }

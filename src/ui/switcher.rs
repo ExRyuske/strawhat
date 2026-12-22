@@ -2,12 +2,18 @@ use crate::apps::icons::IconCache;
 use crate::compositor::WindowInfo;
 use crate::config::SwitcherHoldMod;
 use crate::ui::draw::{
-    downscale_to_max_dim, draw_icon_or_badge, draw_pixmap_contain_rounded,
+    downscale_to_max_dim, draw_close_icon, draw_icon_or_badge, draw_pixmap_contain_rounded,
     draw_shadow_rounded_rect, fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
 };
 use crate::ui::overview::{ease_out_quart, RectF};
 use std::time::Instant;
 use tiny_skia::{Color, Pixmap};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitcherHit {
+    Card(usize),
+    Close(usize),
+}
 
 #[derive(Clone)]
 pub struct SwitcherWindow {
@@ -20,8 +26,8 @@ pub struct SwitcherWindow {
 pub struct SwitcherState {
     pub windows: Vec<SwitcherWindow>,
     pub selected: usize,
-    pub hover_idx: Option<usize>,
-    pub hit_regions: Vec<(RectF, usize)>,
+    pub hover: Option<SwitcherHit>,
+    pub hit_regions: Vec<(RectF, SwitcherHit)>,
     pub panel_rect: Option<RectF>,
     pub hold_mode: bool,
     pub hold_mod: SwitcherHoldMod,
@@ -64,7 +70,7 @@ impl SwitcherState {
         Self {
             windows,
             selected,
-            hover_idx: None,
+            hover: None,
             hit_regions: Vec::new(),
             panel_rect: None,
             hold_mode,
@@ -122,14 +128,14 @@ impl SwitcherState {
         } else if self.selected >= self.windows.len() {
             self.selected = self.windows.len() - 1;
         }
-        self.hover_idx = None;
+        self.hover = None;
         true
     }
 
-    pub fn hit_test(&self, px: f32, py: f32) -> Option<usize> {
-        for (rect, idx) in self.hit_regions.iter().rev() {
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<SwitcherHit> {
+        for (rect, hit) in self.hit_regions.iter().rev() {
             if rect.contains(px, py) {
-                return Some(*idx);
+                return Some(*hit);
             }
         }
         None
@@ -157,9 +163,9 @@ impl SwitcherState {
         let pop = 0.96 + 0.04 * ease;
 
         let pad_x = 24.0 * s;
-        let pad_top = 18.0 * s;
-        let header_h = 34.0 * s;
-        let pad_bot = 20.0 * s;
+        let pad_top = 14.0 * s;
+        let header_h = 28.0 * s;
+        let pad_bot = 16.0 * s;
         let gap_x = 16.0 * s;
         let gap_y = 16.0 * s;
         let avail_w = (sw - 80.0 * s).max(280.0 * s);
@@ -173,9 +179,9 @@ impl SwitcherState {
 
         let mut card_w = ((avail_w - pad_x * 2.0 - gap_x * (cols - 1) as f32) / cols as f32)
             .clamp(156.0 * s, 248.0 * s);
-        let cap_h = 30.0 * s;
+        let cap_h = 24.0 * s;
         let mut thumb_h = (card_w * 0.62).round();
-        let mut card_h = thumb_h + cap_h + 14.0 * s;
+        let mut card_h = thumb_h + cap_h + 7.0 * s;
 
         let full_h = pad_top
             + header_h
@@ -190,10 +196,10 @@ impl SwitcherState {
                 - total_rows.saturating_sub(1) as f32 * gap_y)
                 / total_rows as f32)
                 .max(100.0 * s);
-            let target_w = ((max_card_h - cap_h - 14.0 * s) / 0.62).clamp(140.0 * s, card_w);
+            let target_w = ((max_card_h - cap_h - 7.0 * s) / 0.62).clamp(140.0 * s, card_w);
             card_w = target_w;
             thumb_h = (card_w * 0.62).round();
-            card_h = thumb_h + cap_h + 14.0 * s;
+            card_h = thumb_h + cap_h + 7.0 * s;
         }
 
         let max_vis_rows = (((avail_h - pad_top - header_h - pad_bot + gap_y) / (card_h + gap_y))
@@ -274,7 +280,7 @@ impl SwitcherState {
                 pixmap,
                 &title,
                 panel_x + panel_w * 0.5,
-                panel_y + sc_pad_top + 14.0 * ps,
+                panel_y + sc_pad_top + 13.0 * ps,
                 15.0 * ps,
                 theme::text(),
                 true,
@@ -327,7 +333,10 @@ impl SwitcherState {
                     h: sc_card_h,
                 };
                 let is_sel = idx == self.selected;
-                let is_hov = self.hover_idx == Some(idx);
+                let is_card_hov = matches!(
+                    self.hover,
+                    Some(SwitcherHit::Card(i)) | Some(SwitcherHit::Close(i)) if i == idx
+                );
                 let cr = 12.0 * ps;
 
                 fill_rounded_rect(
@@ -339,7 +348,7 @@ impl SwitcherState {
                     cr,
                     if is_sel {
                         theme::accent_alpha(48)
-                    } else if is_hov {
+                    } else if is_card_hov {
                         theme::hover_overlay()
                     } else {
                         theme::surface()
@@ -389,8 +398,8 @@ impl SwitcherState {
                     );
                 }
 
-                // Icon + short label below thumbnail
-                let cap_y = thumb.y + thumb.h + 7.0 * ps;
+                // Icon + short label below thumbnail (tight symmetric spacing)
+                let cap_y = thumb.y + thumb.h + 6.0 * ps;
                 let isz = 18.0 * ps;
                 draw_icon_or_badge(
                     pixmap,
@@ -433,7 +442,58 @@ impl SwitcherState {
                         theme::border_subtle()
                     },
                 );
-                self.hit_regions.push((card, idx));
+
+                self.hit_regions.push((card, SwitcherHit::Card(idx)));
+
+                // Close button (×) on selected or hovered card
+                if is_sel || is_card_hov {
+                    let close_r = 10.5 * ps;
+                    let ccx = thumb.x + thumb.w - close_r - 5.0 * ps;
+                    let ccy = thumb.y + close_r + 5.0 * ps;
+                    let crect = RectF {
+                        x: ccx - close_r,
+                        y: ccy - close_r,
+                        w: close_r * 2.0,
+                        h: close_r * 2.0,
+                    };
+                    let close_hov = self.hover == Some(SwitcherHit::Close(idx));
+                    fill_rounded_rect(
+                        pixmap,
+                        crect.x,
+                        crect.y,
+                        crect.w,
+                        crect.h,
+                        close_r,
+                        if close_hov {
+                            theme::danger()
+                        } else {
+                            theme::dock_bg()
+                        },
+                    );
+                    stroke_rounded_rect(
+                        pixmap,
+                        crect.x,
+                        crect.y,
+                        crect.w,
+                        crect.h,
+                        close_r,
+                        1.0 * ps,
+                        theme::border(),
+                    );
+                    draw_close_icon(
+                        pixmap,
+                        ccx,
+                        ccy,
+                        3.8 * ps,
+                        1.6 * ps,
+                        if close_hov {
+                            theme::danger_fg()
+                        } else {
+                            theme::text()
+                        },
+                    );
+                    self.hit_regions.push((crect, SwitcherHit::Close(idx)));
+                }
             }
         }
     }
@@ -515,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn switcher_wraps_many_windows_into_multiple_rows() {
+    fn switcher_wraps_many_windows_into_multiple_rows_and_exposes_close_button() {
         let wins: Vec<SwitcherWindow> = (0..10).map(dummy_win).collect();
         let mut sw = SwitcherState::new(wins, false, true, SwitcherHoldMod::Alt);
         sw.anim_progress = 1.0;
@@ -523,12 +583,28 @@ mod tests {
         let mut text = TextRenderer::new();
         let mut icons = IconCache::new();
         sw.render(&mut canvas, 1.0, &mut text, &mut icons);
-        assert_eq!(sw.hit_regions.len(), 10);
-        let first_y = sw.hit_regions[0].0.y;
+        let cards: Vec<RectF> = sw
+            .hit_regions
+            .iter()
+            .filter_map(|(r, h)| matches!(h, SwitcherHit::Card(_)).then_some(*r))
+            .collect();
+        assert_eq!(cards.len(), 10);
+        let close_hit = sw
+            .hit_regions
+            .iter()
+            .find(|(_, h)| *h == SwitcherHit::Close(sw.selected))
+            .map(|(r, _)| *r)
+            .expect("selected card must have a close button");
+        assert_eq!(
+            sw.hit_test(
+                close_hit.x + close_hit.w * 0.5,
+                close_hit.y + close_hit.h * 0.5
+            ),
+            Some(SwitcherHit::Close(sw.selected))
+        );
+        let first_y = cards[0].y;
         assert!(
-            sw.hit_regions
-                .iter()
-                .any(|(r, _)| (r.y - first_y).abs() > 20.0),
+            cards.iter().any(|r| (r.y - first_y).abs() > 20.0),
             "expected multi-row layout for 10 windows"
         );
         let start = sw.selected;
@@ -552,7 +628,12 @@ mod tests {
         let mut text = TextRenderer::new();
         let mut icons = IconCache::new();
         sw.render(&mut canvas, 1.0, &mut text, &mut icons);
-        assert_eq!(sw.hit_regions.len(), 5);
+        let card_count = sw
+            .hit_regions
+            .iter()
+            .filter(|(_, h)| matches!(h, SwitcherHit::Card(_)))
+            .count();
+        assert_eq!(card_count, 5);
         assert!(sw.panel_rect.is_some());
         let t0 = Instant::now();
         for _ in 0..5 {

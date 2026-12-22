@@ -156,7 +156,7 @@ if hl.plugin and hl.plugin.hyprbars then
     }})
     hl.window_rule({{
         name = "strawhat-hyprbars-skip-csd",
-        match = {{ class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen.*|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|cursor.*|windsurf.*|zed.*|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|gedit|gnome-.*|bottles|flatseal|loupe|evince|papers)$" }},
+        match = {{ class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen|zen-browser|app\\.zen_browser\\.zen|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|code-oss|code-insiders|vscodium|codium|cursor.*|windsurf.*|zed|dev\\.zed\\.zed|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|gedit|gnome-.*|bottles|flatseal|loupe|evince|papers|linux-wallpaperengine)$" }},
         ["hyprbars:no_bar"] = true,
     }})
 end"#
@@ -310,12 +310,19 @@ hl.bind("SUPER + mouse:273", hl.dsp.window.resize())
 hl.curve("strawhatZoom", {{ type = "bezier", points = {{ {{0.23, 1}}, {{0.32, 1}} }} }})
 hl.config({{
     binds = {{ scroll_event_delay = 0 }},
-    cursor = {{ zoom_rigid = false, zoom_detached_camera = false }},
+    cursor = {{ zoom_rigid = false, zoom_detached_camera = true }},
 {decoration_block}{misc_focus_block}}})
-hl.animation({{ leaf = "zoomFactor", enabled = true, speed = 2, bezier = "strawhatZoom" }})
-hl.bind("SUPER + mouse_up",   hl.dsp.exec_cmd(strawhat_bin .. " zoom in"))
-hl.bind("SUPER + mouse_down", hl.dsp.exec_cmd(strawhat_bin .. " zoom out"))
-hl.bind("SUPER + mouse:274",  hl.dsp.exec_cmd(strawhat_bin .. " zoom reset"))
+hl.animation({{ leaf = "zoomFactor", enabled = true, speed = 3, bezier = "strawhatZoom" }})
+local function strawhat_zoom(mult)
+    local cur = tonumber(hl.get_config("cursor:zoom_factor")) or 1.0
+    local next_z = (mult == 0) and 1.0 or (cur * mult)
+    if next_z < 1.04 then next_z = 1.0 end
+    if next_z > 6.0 then next_z = 6.0 end
+    hl.config({{ cursor = {{ zoom_factor = next_z }} }})
+end
+hl.bind("SUPER + mouse_up",   function() strawhat_zoom(1.22) end)
+hl.bind("SUPER + mouse_down", function() strawhat_zoom(1 / 1.22) end)
+hl.bind("SUPER + mouse:274",  function() strawhat_zoom(0) end)
 
 -- 4. Windows-style region screenshot (with drawing & OCR) -> clipboard + Pictures/Screenshots
 hl.bind("{sc_ss}",  hl.dsp.exec_cmd(strawhat_bin .. " screenshot"))
@@ -447,7 +454,7 @@ binds {{
 }}
 cursor {{
     zoom_rigid = false
-    zoom_detached_camera = false
+    zoom_detached_camera = true
 }}
 {decoration_conf}{misc_focus_conf}animation = zoomFactor, 1, 2, default
 bind = SUPER, mouse_up, exec, $strawhat zoom in
@@ -866,11 +873,11 @@ mod tests {
         assert!(lua.contains("window maximize-id %WIN%"));
         assert!(lua.contains("window minimize-id %WIN%"));
         assert!(lua.contains("allow_new_top_layers_over_existing_fullscreen = true"));
-        assert!(lua.contains("zoom_detached_camera = false"));
+        assert!(lua.contains("zoom_detached_camera = true"));
         assert!(lua.contains("active_opacity = 1.0"));
         assert!(lua.contains("inactive_opacity = 1.0"));
         assert!(lua.contains("focus_on_activate = true"));
-        assert!(lua.contains("SUPER + mouse_up\",   hl.dsp.exec_cmd(strawhat_bin .. \" zoom in\")"));
+        assert!(lua.contains("strawhat_zoom(1.22)"));
         assert!(lua.contains("brave.*"));
         assert!(!lua.contains("|gtk.*|"));
         assert!(lua.contains("ALT + Tab"));

@@ -2005,6 +2005,7 @@ name = "strawhat"
 version = "0.1.5"
 dependencies = [
  "fontdue",
+ "image",
  "kbvm",
  "memmap2",
  "png",

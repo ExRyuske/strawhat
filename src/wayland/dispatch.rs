@@ -275,8 +275,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         ActiveMode::Switcher(sw) => {
                             let scale = state.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
                             let hov = sw.hit_test(state.pointer_x * scale, state.pointer_y * scale);
-                            if sw.hover_idx != hov {
-                                sw.hover_idx = hov;
+                            if sw.hover != hov {
+                                sw.hover = hov;
                                 state.needs_redraw = true;
                             }
                             if hov.is_some() {
@@ -445,8 +445,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                     }
                     ActiveMode::Switcher(sw) => {
                         let hov = sw.hit_test(px, py);
-                        if sw.hover_idx != hov {
-                            sw.hover_idx = hov;
+                        if sw.hover != hov {
+                            sw.hover = hov;
                             state.needs_redraw = true;
                         }
                         let shape = if hov.is_some() {

@@ -1,16 +1,20 @@
 use crate::config::Config;
 use crate::i18n::tr;
 use crate::ui::draw::{
-    draw_close_icon, draw_gear_icon, draw_shadow_rounded_rect, fill_rounded_rect,
-    stroke_rounded_rect, theme, TextRenderer,
+    draw_close_icon, draw_gear_icon, draw_pixmap_cover_rounded, draw_shadow_rounded_rect,
+    fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
 };
 use crate::ui::overview::{ease_out_quart, RectF};
+use crate::ui::wallpaper::load_and_scale_image;
+use crate::wallpaper_engine::{self, WpeItem};
+use std::collections::HashMap;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
     Shortcuts,
+    Wallpapers,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +24,10 @@ pub enum SettingsHit {
     Language(String),
     Toggle(String),
     ShortcutRow(String),
+    WpeSelect(String),
+    WpeToggleSilent,
+    WpeStop,
+    WpeRefresh,
     ResetDefaults,
     Done,
 }
@@ -35,6 +43,10 @@ pub struct SettingsState {
     pub anim_progress: f32,
     pub panel_rect: Option<RectF>,
     pub hit_regions: Vec<(RectF, SettingsHit)>,
+    pub wpe_items: Vec<WpeItem>,
+    pub wpe_thumbs: HashMap<String, Option<Pixmap>>,
+    pub wpe_installed: bool,
+    pub wpe_loaded: bool,
 }
 
 impl SettingsState {
@@ -50,7 +62,24 @@ impl SettingsState {
             anim_progress: 0.0,
             panel_rect: None,
             hit_regions: Vec::new(),
+            wpe_items: Vec::new(),
+            wpe_thumbs: HashMap::new(),
+            wpe_installed: false,
+            wpe_loaded: false,
         }
+    }
+
+    pub fn ensure_wpe_loaded(&mut self) {
+        if !self.wpe_loaded {
+            self.refresh_wpe();
+        }
+    }
+
+    pub fn refresh_wpe(&mut self) {
+        self.wpe_installed = wallpaper_engine::is_installed();
+        self.wpe_items = wallpaper_engine::discover_workshop_items();
+        self.wpe_thumbs.clear();
+        self.wpe_loaded = true;
     }
 
     pub fn set_tab(&mut self, tab: SettingsTab) {
@@ -60,6 +89,9 @@ impl SettingsState {
             self.selected_idx = 0;
             self.scroll_y = 0.0;
             self.status_msg = None;
+            if tab == SettingsTab::Wallpapers {
+                self.ensure_wpe_loaded();
+            }
         }
     }
 
@@ -101,6 +133,9 @@ impl SettingsState {
         text: &mut TextRenderer,
         config: &Config,
     ) {
+        if self.tab == SettingsTab::Wallpapers {
+            self.ensure_wpe_loaded();
+        }
         self.hit_regions.clear();
         let sw = pixmap.width() as f32;
         let sh = pixmap.height() as f32;
@@ -188,18 +223,19 @@ impl SettingsState {
         );
         self.hit_regions.push((crect, SettingsHit::Close));
 
-        // Tab bar (General | Shortcuts)
+        // Tab bar (General | Shortcuts | Wallpapers)
         let tab_y = py + hdr_h;
         let tab_h = 30.0 * ps;
         let tabs = [
             (SettingsTab::General, tr("Общие", "General")),
             (SettingsTab::Shortcuts, tr("Горячие клавиши", "Shortcuts")),
+            (SettingsTab::Wallpapers, tr("Обои", "Wallpapers")),
         ];
         let mut tx = px + pad_x;
         for (tab_kind, tab_lbl) in tabs {
             let active = self.tab == tab_kind;
             let hov = matches!(self.hover, Some(SettingsHit::Tab(t)) if t == tab_kind);
-            let tab_w = text.measure(tab_lbl, 12.5 * ps, active) + 26.0 * ps;
+            let tab_w = text.measure(tab_lbl, 12.5 * ps, active) + 24.0 * ps;
             let trect = RectF {
                 x: tx,
                 y: tab_y,
@@ -249,15 +285,16 @@ impl SettingsState {
                 active,
             );
             self.hit_regions.push((trect, SettingsHit::Tab(tab_kind)));
-            tx += tab_w + 10.0 * ps;
+            tx += tab_w + 8.0 * ps;
         }
 
         let hint = match self.tab {
             SettingsTab::General => tr("Изменения применяются сразу", "Changes apply immediately"),
             SettingsTab::Shortcuts => tr(
-                "Кликните по клавише, чтобы перезаписать (Esc — отмена)",
-                "Click a shortcut to rebind (Esc to cancel)",
+                "Кликните для записи (Esc — отмена)",
+                "Click to rebind (Esc to cancel)",
             ),
+            SettingsTab::Wallpapers => "Wallpaper Engine",
         };
         let hint_x = tx + 4.0 * ps;
         let hint_max = px + pw - pad_x - hint_x;
@@ -281,24 +318,22 @@ impl SettingsState {
         let list_w = pw - pad_x * 2.0;
         let row_h = 46.0 * ps;
         let row_gap = 8.0 * ps;
-
-        let total_rows = match self.tab {
-            SettingsTab::General => 1 + config.toggle_items().len(),
-            SettingsTab::Shortcuts => config.shortcuts.entries().len(),
-        };
-        let total_h = total_rows as f32 * row_h + total_rows.saturating_sub(1) as f32 * row_gap;
-        self.max_scroll_y = (total_h - list_h).max(0.0);
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-
-        let list_right_pad = if self.max_scroll_y > 1.0 {
-            12.0 * ps
-        } else {
-            0.0
-        };
-        let eff_w = list_w - list_right_pad;
+        let mut total_h = 0.0f32;
 
         match self.tab {
             SettingsTab::General => {
+                let total_rows = 1 + config.toggle_items().len();
+                total_h = total_rows as f32 * row_h + total_rows.saturating_sub(1) as f32 * row_gap;
+                self.max_scroll_y = (total_h - list_h).max(0.0);
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+                let list_right_pad = if self.max_scroll_y > 1.0 {
+                    12.0 * ps
+                } else {
+                    0.0
+                };
+                let eff_w = list_w - list_right_pad;
+
                 // Row 0: Interface language selector
                 let ry0 = list_top - self.scroll_y;
                 if ry0 + row_h >= list_top && ry0 <= list_top + list_h {
@@ -574,6 +609,18 @@ impl SettingsState {
             }
             SettingsTab::Shortcuts => {
                 let entries = config.shortcuts.entries();
+                total_h =
+                    entries.len() as f32 * row_h + entries.len().saturating_sub(1) as f32 * row_gap;
+                self.max_scroll_y = (total_h - list_h).max(0.0);
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+                let list_right_pad = if self.max_scroll_y > 1.0 {
+                    12.0 * ps
+                } else {
+                    0.0
+                };
+                let eff_w = list_w - list_right_pad;
+
                 for (i, (id, label, binding)) in entries.iter().enumerate() {
                     let ry = list_top + i as f32 * (row_h + row_gap) - self.scroll_y;
                     if ry + row_h < list_top || ry > list_top + list_h {
@@ -699,13 +746,401 @@ impl SettingsState {
                     ));
                 }
             }
+            SettingsTab::Wallpapers => {
+                // Action toolbar: active status + Mute | Stop | Refresh
+                let bar_h = 34.0 * ps;
+                let bar_y = list_top;
+                let mut rx = px + pw - pad_x;
+
+                let ref_lbl = tr("Обновить", "Refresh");
+                let ref_w = text.measure(ref_lbl, 11.5 * ps, false) + 20.0 * ps;
+                rx -= ref_w;
+                let ref_rect = RectF {
+                    x: rx,
+                    y: bar_y + 3.0 * ps,
+                    w: ref_w,
+                    h: bar_h - 6.0 * ps,
+                };
+                let ref_hov = matches!(self.hover, Some(SettingsHit::WpeRefresh));
+                fill_rounded_rect(
+                    pixmap,
+                    ref_rect.x,
+                    ref_rect.y,
+                    ref_rect.w,
+                    ref_rect.h,
+                    8.0 * ps,
+                    if ref_hov {
+                        theme::surface_hover()
+                    } else {
+                        theme::surface()
+                    },
+                );
+                stroke_rounded_rect(
+                    pixmap,
+                    ref_rect.x,
+                    ref_rect.y,
+                    ref_rect.w,
+                    ref_rect.h,
+                    8.0 * ps,
+                    1.0 * ps,
+                    theme::border_subtle(),
+                );
+                text.draw_centered(
+                    pixmap,
+                    ref_lbl,
+                    ref_rect.x + ref_rect.w * 0.5,
+                    ref_rect.y + ref_rect.h * 0.5 + 3.9 * ps,
+                    11.5 * ps,
+                    theme::text(),
+                    false,
+                );
+                self.hit_regions.push((ref_rect, SettingsHit::WpeRefresh));
+
+                let stop_lbl = tr("Стоп", "Stop");
+                let stop_w = text.measure(stop_lbl, 11.5 * ps, false) + 20.0 * ps;
+                rx -= stop_w + 8.0 * ps;
+                let stop_rect = RectF {
+                    x: rx,
+                    y: bar_y + 3.0 * ps,
+                    w: stop_w,
+                    h: bar_h - 6.0 * ps,
+                };
+                let stop_hov = matches!(self.hover, Some(SettingsHit::WpeStop));
+                fill_rounded_rect(
+                    pixmap,
+                    stop_rect.x,
+                    stop_rect.y,
+                    stop_rect.w,
+                    stop_rect.h,
+                    8.0 * ps,
+                    if stop_hov {
+                        theme::danger()
+                    } else {
+                        theme::surface()
+                    },
+                );
+                stroke_rounded_rect(
+                    pixmap,
+                    stop_rect.x,
+                    stop_rect.y,
+                    stop_rect.w,
+                    stop_rect.h,
+                    8.0 * ps,
+                    1.0 * ps,
+                    theme::border_subtle(),
+                );
+                text.draw_centered(
+                    pixmap,
+                    stop_lbl,
+                    stop_rect.x + stop_rect.w * 0.5,
+                    stop_rect.y + stop_rect.h * 0.5 + 3.9 * ps,
+                    11.5 * ps,
+                    if stop_hov {
+                        theme::danger_fg()
+                    } else {
+                        theme::text()
+                    },
+                    false,
+                );
+                self.hit_regions.push((stop_rect, SettingsHit::WpeStop));
+
+                let silent_on = config.wallpaper_engine.silent;
+                let mute_lbl = tr("Без звука", "Mute");
+                let mute_w = text.measure(mute_lbl, 11.5 * ps, silent_on) + 20.0 * ps;
+                rx -= mute_w + 8.0 * ps;
+                let mute_rect = RectF {
+                    x: rx,
+                    y: bar_y + 3.0 * ps,
+                    w: mute_w,
+                    h: bar_h - 6.0 * ps,
+                };
+                let mute_hov = matches!(self.hover, Some(SettingsHit::WpeToggleSilent));
+                fill_rounded_rect(
+                    pixmap,
+                    mute_rect.x,
+                    mute_rect.y,
+                    mute_rect.w,
+                    mute_rect.h,
+                    8.0 * ps,
+                    if silent_on {
+                        theme::accent_soft()
+                    } else if mute_hov {
+                        theme::surface_hover()
+                    } else {
+                        theme::surface()
+                    },
+                );
+                stroke_rounded_rect(
+                    pixmap,
+                    mute_rect.x,
+                    mute_rect.y,
+                    mute_rect.w,
+                    mute_rect.h,
+                    8.0 * ps,
+                    1.0 * ps,
+                    if silent_on {
+                        theme::accent()
+                    } else {
+                        theme::border_subtle()
+                    },
+                );
+                text.draw_centered(
+                    pixmap,
+                    mute_lbl,
+                    mute_rect.x + mute_rect.w * 0.5,
+                    mute_rect.y + mute_rect.h * 0.5 + 3.9 * ps,
+                    11.5 * ps,
+                    if silent_on {
+                        theme::accent()
+                    } else {
+                        theme::text_muted()
+                    },
+                    silent_on,
+                );
+                self.hit_regions
+                    .push((mute_rect, SettingsHit::WpeToggleSilent));
+
+                let status_str =
+                    if config.wallpaper_engine.enabled && !config.wallpaper_engine.bg.is_empty() {
+                        format!(
+                            "{}: {}",
+                            tr("Активно", "Active"),
+                            config.wallpaper_engine.bg
+                        )
+                    } else {
+                        format!(
+                            "{}: {}",
+                            tr("Подписки", "Workshop items"),
+                            self.wpe_items.len()
+                        )
+                    };
+                let st_max = (rx - (px + pad_x) - 10.0 * ps).max(40.0);
+                let st_disp = text.ellipsize(&status_str, st_max, 12.0 * ps, false);
+                text.draw(
+                    pixmap,
+                    &st_disp,
+                    px + pad_x + 2.0 * ps,
+                    bar_y + bar_h * 0.5 + 4.0 * ps,
+                    12.0 * ps,
+                    theme::text_muted(),
+                    false,
+                );
+
+                let mut grid_top = bar_y + bar_h + 10.0 * ps;
+                if !self.wpe_installed {
+                    let banner_h = 34.0 * ps;
+                    fill_rounded_rect(
+                        pixmap,
+                        px + pad_x,
+                        grid_top,
+                        list_w,
+                        banner_h,
+                        9.0 * ps,
+                        theme::surface(),
+                    );
+                    stroke_rounded_rect(
+                        pixmap,
+                        px + pad_x,
+                        grid_top,
+                        list_w,
+                        banner_h,
+                        9.0 * ps,
+                        1.0 * ps,
+                        theme::border(),
+                    );
+                    let msg = tr(
+                        "Установите linux-wallpaperengine (paru -S linux-wallpaperengine-git)",
+                        "Install linux-wallpaperengine (paru -S linux-wallpaperengine-git)",
+                    );
+                    let msg_disp = text.ellipsize(msg, list_w - 24.0 * ps, 11.5 * ps, false);
+                    text.draw(
+                        pixmap,
+                        &msg_disp,
+                        px + pad_x + 12.0 * ps,
+                        grid_top + banner_h * 0.5 + 3.9 * ps,
+                        11.5 * ps,
+                        theme::text_muted(),
+                        false,
+                    );
+                    grid_top += banner_h + 10.0 * ps;
+                }
+
+                let grid_h = (py + ph - footer_h - grid_top).max(60.0 * ps);
+                if self.wpe_items.is_empty() {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    let empty_msg = tr(
+                        "Подписки Wallpaper Engine не найдены (Steam Workshop 431960)",
+                        "No Wallpaper Engine subscriptions found (Steam Workshop 431960)",
+                    );
+                    text.draw_centered(
+                        pixmap,
+                        empty_msg,
+                        px + pw * 0.5,
+                        grid_top + grid_h * 0.45,
+                        12.5 * ps,
+                        theme::text_muted(),
+                        false,
+                    );
+                } else {
+                    let cols = 3usize;
+                    let gap = 10.0 * ps;
+                    let rows = self.wpe_items.len().div_ceil(cols);
+                    let pre_cw = (list_w - gap * (cols - 1) as f32) / cols as f32;
+                    let pre_ch = (pre_cw * 0.58 + 28.0 * ps).round();
+                    total_h = rows as f32 * pre_ch + rows.saturating_sub(1) as f32 * gap;
+                    self.max_scroll_y = (total_h - grid_h).max(0.0);
+                    self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+                    let right_pad = if self.max_scroll_y > 1.0 {
+                        12.0 * ps
+                    } else {
+                        0.0
+                    };
+                    let eff_w = list_w - right_pad;
+                    let cw = (eff_w - gap * (cols - 1) as f32) / cols as f32;
+                    let thumb_h = (cw * 0.58).round();
+                    let ch = thumb_h + 28.0 * ps;
+                    let active_bg = &config.wallpaper_engine.bg;
+
+                    for i in 0..self.wpe_items.len() {
+                        let r = i / cols;
+                        let c = i % cols;
+                        let cx = px + pad_x + c as f32 * (cw + gap);
+                        let cy = grid_top + r as f32 * (ch + gap) - self.scroll_y;
+                        if cy + ch < grid_top || cy > grid_top + grid_h {
+                            continue;
+                        }
+                        let item_id = self.wpe_items[i].id.clone();
+                        let item_title = self.wpe_items[i].title.clone();
+                        let item_kind = self.wpe_items[i].kind.clone();
+                        let prev_path = self.wpe_items[i].preview_path.clone();
+
+                        if !self.wpe_thumbs.contains_key(&item_id) {
+                            let loaded = prev_path
+                                .as_deref()
+                                .and_then(|p| load_and_scale_image(p, 220, 140));
+                            self.wpe_thumbs.insert(item_id.clone(), loaded);
+                        }
+
+                        let card = RectF {
+                            x: cx,
+                            y: cy,
+                            w: cw,
+                            h: ch,
+                        };
+                        let is_active = config.wallpaper_engine.enabled && active_bg == &item_id;
+                        let is_hov =
+                            matches!(&self.hover, Some(SettingsHit::WpeSelect(h)) if h == &item_id);
+                        fill_rounded_rect(
+                            pixmap,
+                            card.x,
+                            card.y,
+                            card.w,
+                            card.h,
+                            10.0 * ps,
+                            if is_active {
+                                theme::accent_alpha(40)
+                            } else if is_hov {
+                                theme::surface_hover()
+                            } else {
+                                theme::surface()
+                            },
+                        );
+                        if let Some(Some(pm)) = self.wpe_thumbs.get(&item_id) {
+                            draw_pixmap_cover_rounded(
+                                pixmap,
+                                pm,
+                                card.x + 5.0 * ps,
+                                card.y + 5.0 * ps,
+                                card.w - 10.0 * ps,
+                                thumb_h - 5.0 * ps,
+                                7.0 * ps,
+                            );
+                        } else {
+                            fill_rounded_rect(
+                                pixmap,
+                                card.x + 5.0 * ps,
+                                card.y + 5.0 * ps,
+                                card.w - 10.0 * ps,
+                                thumb_h - 5.0 * ps,
+                                7.0 * ps,
+                                theme::card_bg(),
+                            );
+                        }
+                        let t_disp =
+                            text.ellipsize(&item_title, card.w - 56.0 * ps, 11.0 * ps, is_active);
+                        text.draw(
+                            pixmap,
+                            &t_disp,
+                            card.x + 8.0 * ps,
+                            card.y + thumb_h + 17.0 * ps,
+                            11.0 * ps,
+                            theme::text(),
+                            is_active,
+                        );
+                        let badge = match item_kind.as_str() {
+                            "video" => "Video",
+                            "web" => "Web",
+                            _ => "Scene",
+                        };
+                        let bw = text.measure(badge, 9.5 * ps, true) + 10.0 * ps;
+                        fill_rounded_rect(
+                            pixmap,
+                            card.x + card.w - bw - 6.0 * ps,
+                            card.y + thumb_h + 6.0 * ps,
+                            bw,
+                            16.0 * ps,
+                            8.0 * ps,
+                            theme::card_bg(),
+                        );
+                        text.draw_centered(
+                            pixmap,
+                            badge,
+                            card.x + card.w - bw * 0.5 - 6.0 * ps,
+                            card.y + thumb_h + 17.0 * ps,
+                            9.5 * ps,
+                            theme::text_muted(),
+                            true,
+                        );
+                        stroke_rounded_rect(
+                            pixmap,
+                            card.x,
+                            card.y,
+                            card.w,
+                            card.h,
+                            10.0 * ps,
+                            if is_active { 1.8 * ps } else { 1.0 * ps },
+                            if is_active {
+                                theme::accent()
+                            } else {
+                                theme::border_subtle()
+                            },
+                        );
+
+                        let cy0 = cy.max(grid_top);
+                        let cy1 = (cy + ch).min(grid_top + grid_h);
+                        if cy1 > cy0 {
+                            self.hit_regions.push((
+                                RectF {
+                                    x: card.x,
+                                    y: cy0,
+                                    w: card.w,
+                                    h: cy1 - cy0,
+                                },
+                                SettingsHit::WpeSelect(item_id),
+                            ));
+                        }
+                    }
+                }
+            }
         }
 
         // Scrollbar
         if self.max_scroll_y > 1.0 {
             let track_x = px + pw - pad_x - 5.0 * ps;
             let track_w = 5.0 * ps;
-            let thumb_h = ((list_h / total_h) * list_h).clamp(28.0 * ps, list_h * 0.8);
+            let thumb_h = ((list_h / total_h.max(1.0)) * list_h).clamp(28.0 * ps, list_h * 0.8);
             let thumb_y = list_top + (self.scroll_y / self.max_scroll_y) * (list_h - thumb_h);
             fill_rounded_rect(
                 pixmap,
@@ -834,7 +1269,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_renders_general_and_shortcuts_tabs() {
+    fn settings_renders_general_shortcuts_and_wallpapers_tabs() {
         let mut st = SettingsState::new();
         st.anim_progress = 1.0;
         let cfg = Config::default();
@@ -848,6 +1283,10 @@ mod tests {
             .hit_regions
             .iter()
             .any(|(_, h)| matches!(h, SettingsHit::Tab(SettingsTab::Shortcuts))));
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::Tab(SettingsTab::Wallpapers))));
         assert!(st
             .hit_regions
             .iter()
@@ -885,5 +1324,18 @@ mod tests {
         assert!(st.is_recording());
         assert!(st.cancel_recording());
         assert!(!st.is_recording());
+
+        // Switch to Wallpapers tab
+        st.wpe_loaded = true;
+        st.set_tab(SettingsTab::Wallpapers);
+        st.render(&mut pm, 1.0, &mut text, &cfg);
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::WpeToggleSilent)));
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::WpeRefresh)));
     }
 }

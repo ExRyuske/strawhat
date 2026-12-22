@@ -6,6 +6,7 @@ mod ipc;
 mod ocr;
 mod setup;
 mod ui;
+mod wallpaper_engine;
 mod wayland;
 mod windows;
 mod zoom;
@@ -172,6 +173,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             send_and_print(&IpcCommand::DragUpdate { x, y })
         }
         "drag-end" => send_and_print(&IpcCommand::DragEnd),
+        "wallpaper" => handle_wallpaper_cli(&args[1..]),
         "status" => send_and_print(&IpcCommand::Status),
         "quit" | "stop" => send_and_print(&IpcCommand::Quit),
         "setup" => {
@@ -218,6 +220,71 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "list" => {
+            let items = wallpaper_engine::discover_workshop_items();
+            if items.is_empty() {
+                println!("No Wallpaper Engine workshop items found.");
+            } else {
+                for it in items {
+                    println!("{}\t[{}]\t{}", it.id, it.kind, it.title);
+                }
+            }
+            Ok(())
+        }
+        "status" => {
+            let cfg = Config::load();
+            let running = wallpaper_engine::detect_running_bg(None);
+            let out = serde_json::json!({
+                "installed": wallpaper_engine::is_installed(),
+                "enabled": cfg.wallpaper_engine.enabled,
+                "configured_bg": cfg.wallpaper_engine.bg,
+                "running_bg": running,
+                "fps": cfg.wallpaper_engine.fps,
+                "silent": cfg.wallpaper_engine.silent,
+                "workshop_items": wallpaper_engine::discover_workshop_items().len(),
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            Ok(())
+        }
+        "set" => {
+            let bg = args
+                .get(1)
+                .ok_or("usage: strawhat wallpaper set <id|path>")?;
+            let mut cfg = Config::load();
+            cfg.wallpaper_engine.enabled = true;
+            cfg.wallpaper_engine.bg = bg.clone();
+            cfg.save()?;
+            let backend = compositor::detect_backend();
+            let mons: Vec<String> = backend.monitors().into_iter().map(|m| m.name).collect();
+            wallpaper_engine::apply_wallpaper(
+                bg,
+                &mons,
+                cfg.wallpaper_engine.fps,
+                cfg.wallpaper_engine.silent,
+                &cfg.wallpaper_engine.extra_args,
+            )?;
+            let _ = send_command(&IpcCommand::WallpaperReload);
+            println!("Applied Wallpaper Engine background: {bg}");
+            Ok(())
+        }
+        "stop" => {
+            let mut cfg = Config::load();
+            cfg.wallpaper_engine.enabled = false;
+            cfg.save()?;
+            wallpaper_engine::stop_wallpaper()?;
+            let _ = send_command(&IpcCommand::WallpaperReload);
+            println!("Stopped Wallpaper Engine background.");
+            Ok(())
+        }
+        other => Err(format!(
+            "usage: strawhat wallpaper <list|set <id|path>|stop|status> (got '{other}')"
+        )),
+    }
+}
+
 fn send_and_print(cmd: &IpcCommand) -> Result<(), String> {
     let resp = send_command(cmd)?;
     if let Some(data) = resp.data {
@@ -254,6 +321,7 @@ USAGE:
     strawhat ocr-full                        Run multilingual OCR on full screen
     strawhat ocr-install [default|all|...]   Download PP-OCRv5 neural OCR models
     strawhat ocr-worker <png> [langs]        Internal subprocess OCR runner
+    strawhat wallpaper <list|set|stop|status> Manage Wallpaper Engine backgrounds
     strawhat status                          Show daemon status & active protocols
     strawhat setup [--apply] [--compositor] [--mode floating|tiling]
     strawhat quit                            Stop running daemon

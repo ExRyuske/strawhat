@@ -27,6 +27,15 @@ pub fn window_has_csd_uncached(win: &WindowInfo) -> bool {
 /// Detects whether a window already draws its own client-side decorations (CSD)
 /// with native titlebar buttons (GTK3/4, libadwaita, Firefox, Chromium, Electron, etc.).
 pub fn window_has_csd(win: &WindowInfo, cache: &mut HashMap<i32, bool>) -> bool {
+    let app = win.app_id.to_ascii_lowercase();
+    if app == "com.obsproject.studio"
+        || app == "obs"
+        || app == "opencode"
+        || app.starts_with("ai.opencode.")
+    {
+        return false;
+    }
+
     if win.pid > 0 {
         if let Some(&cached) = cache.get(&win.pid) {
             return cached;
@@ -34,56 +43,36 @@ pub fn window_has_csd(win: &WindowInfo, cache: &mut HashMap<i32, bool>) -> bool 
         let maps_path = format!("/proc/{}/maps", win.pid);
         if let Ok(maps) = fs::read_to_string(&maps_path) {
             let lower = maps.to_ascii_lowercase();
-            let has_csd_lib = lower.contains("libadwaita")
+            let has_qt = lower.contains("libqt5") || lower.contains("libqt6");
+            let has_strict_csd = lower.contains("libadwaita")
                 || lower.contains("libhandy")
                 || lower.contains("libxul")
-                || lower.contains("chromium")
-                || lower.contains("electron")
-                || lower.contains("libcef")
                 || lower.contains("/brave")
                 || lower.contains("/chrome")
                 || lower.contains("/vivaldi")
                 || lower.contains("/opera")
                 || lower.contains("/msedge");
+            let has_electron = lower.contains("chromium") || lower.contains("electron");
+            let has_csd_lib = has_strict_csd || (has_electron && !has_qt);
             cache.insert(win.pid, has_csd_lib);
             if has_csd_lib {
                 return true;
             }
         }
     }
-    let app = win.app_id.to_ascii_lowercase();
-    const CSD_PREFIXES: &[&str] = &[
-        "org.cachyos.",
-        "org.gnome.",
-        "gnome-",
-        "firefox",
-        "zen",
-        "librewolf",
-        "floorp",
-        "waterfox",
-        "chromium",
-        "brave",
-        "chrome",
-        "google-chrome",
-        "vivaldi",
-        "opera",
-        "microsoft-edge",
-        "edge",
+
+    const CSD_EXACT: &[&str] = &[
         "code",
-        "cursor",
-        "windsurf",
+        "code-oss",
+        "code-insiders",
+        "code-url-handler",
+        "vscodium",
+        "codium",
+        "zen",
+        "zen-browser",
+        "app.zen_browser.zen",
         "zed",
-        "discord",
-        "vesktop",
-        "armcord",
-        "webcord",
-        "telegram",
-        "org.telegram.",
-        "obsidian",
-        "spotify",
-        "slack",
-        "element",
-        "signal",
+        "dev.zed.zed",
         "steam",
         "lutris",
         "heroic",
@@ -94,10 +83,41 @@ pub fn window_has_csd(win: &WindowInfo, cache: &mut HashMap<i32, bool>) -> bool 
         "loupe",
         "evince",
         "papers",
+        "obsidian",
+        "slack",
+        "element",
+        "signal",
+        "discord",
+        "vesktop",
+        "armcord",
+        "webcord",
+        "linux-wallpaperengine",
     ];
-    CSD_PREFIXES
-        .iter()
-        .any(|p| app.starts_with(p) || app.contains(p))
+    if CSD_EXACT.contains(&app.as_str()) {
+        return true;
+    }
+
+    const CSD_SUBSTR: &[&str] = &[
+        "org.cachyos.",
+        "org.gnome.",
+        "gnome-",
+        "firefox",
+        "librewolf",
+        "floorp",
+        "waterfox",
+        "chromium",
+        "brave",
+        "google-chrome",
+        "vivaldi",
+        "opera",
+        "microsoft-edge",
+        "msedge",
+        "cursor",
+        "windsurf",
+        "org.telegram.",
+        "spotify",
+    ];
+    CSD_SUBSTR.iter().any(|p| app.contains(p))
 }
 
 pub struct TitlebarState {
@@ -398,6 +418,14 @@ mod tests {
         ));
         assert!(!window_has_csd(&mk("pavucontrol"), &mut cache));
         assert!(!window_has_csd(&mk("thunar"), &mut cache));
+        assert!(!window_has_csd(&mk("com.obsproject.Studio"), &mut cache));
+        assert!(!window_has_csd(&mk("obs"), &mut cache));
+        assert!(!window_has_csd(&mk("OpenCode"), &mut cache));
+        assert!(!window_has_csd(&mk("opencode"), &mut cache));
+        assert!(!window_has_csd(&mk("ai.opencode.desktop"), &mut cache));
+        assert!(window_has_csd(&mk("code"), &mut cache));
+        assert!(window_has_csd(&mk("Code"), &mut cache));
+        assert!(window_has_csd(&mk("brave-browser"), &mut cache));
         assert!(window_has_csd(&mk("brave-origin-bin"), &mut cache));
         assert!(window_has_csd(&mk("discord"), &mut cache));
         assert!(window_has_csd(&mk("firefox"), &mut cache));

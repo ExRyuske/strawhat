@@ -32,7 +32,7 @@ use crate::ui::overview::{
 };
 use crate::ui::screenshot::{ScreenshotState, ScreenshotTool, ToolbarHit};
 use crate::ui::settings::{SettingsHit, SettingsState, SettingsTab};
-use crate::ui::switcher::{SwitcherState, SwitcherWindow};
+use crate::ui::switcher::{SwitcherHit, SwitcherState, SwitcherWindow};
 use crate::ui::titlebar::{render_snap_preview, window_has_csd, TitlebarHit, TitlebarState};
 use crate::ui::wallpaper::{PrewarmedWallpaper, WallpaperCache};
 use crate::wayland::capture::{
@@ -209,7 +209,6 @@ struct AppState {
     ws_anim_start: Option<Instant>,
     last_ws_wheel: Option<Instant>,
     last_caret_toggle: Instant,
-    last_super_tap: Option<Instant>,
     last_super_dedup: Option<Instant>,
     last_switcher_commit: Option<Instant>,
     pending_activate: Option<(WindowInfo, String)>,
@@ -341,7 +340,6 @@ impl AppState {
             ws_anim_start: None,
             last_ws_wheel: None,
             last_caret_toggle: Instant::now(),
-            last_super_tap: None,
             last_super_dedup: None,
             last_switcher_commit: None,
             pending_activate: None,
@@ -1076,6 +1074,62 @@ impl AppState {
         self.needs_redraw = true;
     }
 
+    fn apply_wpe_wallpaper(&mut self, id: &str) {
+        let mons: Vec<String> = self
+            .outputs
+            .iter()
+            .map(|o| o.name.clone())
+            .filter(|n| !n.is_empty())
+            .collect();
+        let fps = self.config.wallpaper_engine.fps;
+        let silent = self.config.wallpaper_engine.silent;
+        let extra = self.config.wallpaper_engine.extra_args.clone();
+        let res = crate::wallpaper_engine::apply_wallpaper(id, &mons, fps, silent, &extra);
+        match res {
+            Ok(()) => {
+                self.config.wallpaper_engine.enabled = true;
+                self.config.wallpaper_engine.bg = id.to_string();
+                let _ = self.config.save();
+                self.wallpaper_cache.set_wpe_bg(Some(id.to_string()));
+                self.wallpaper_cache.invalidate();
+                self.reusable_overview_bg = None;
+                if let Some(item) = crate::wallpaper_engine::find_item(id) {
+                    std::thread::spawn(move || {
+                        let _ = crate::wallpaper_engine::extract_hd_frame_if_video(&item);
+                    });
+                }
+                if let ActiveMode::Settings(st) = &mut self.active_mode {
+                    st.set_status(
+                        crate::i18n::tr("Обои применены", "Wallpaper applied"),
+                        false,
+                    );
+                }
+            }
+            Err(e) => {
+                if let ActiveMode::Settings(st) = &mut self.active_mode {
+                    st.set_status(format!("{}: {e}", crate::i18n::tr("Ошибка", "Error")), true);
+                }
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    fn stop_wpe_wallpaper(&mut self) {
+        self.config.wallpaper_engine.enabled = false;
+        let _ = self.config.save();
+        let _ = crate::wallpaper_engine::stop_wallpaper();
+        self.wallpaper_cache.set_wpe_bg(None);
+        self.wallpaper_cache.invalidate();
+        self.reusable_overview_bg = None;
+        if let ActiveMode::Settings(st) = &mut self.active_mode {
+            st.set_status(
+                crate::i18n::tr("Обои остановлены", "Wallpaper stopped"),
+                false,
+            );
+        }
+        self.needs_redraw = true;
+    }
+
     fn reset_shortcuts_to_default(&mut self) {
         self.config.shortcuts = crate::config::ShortcutsConfig::default();
         let save_res = self.config.save();
@@ -1302,6 +1356,29 @@ impl AppState {
         Ok(())
     }
 
+    fn close_switcher_window_at(&mut self, idx: usize) {
+        let win = {
+            let ActiveMode::Switcher(sw) = &mut self.active_mode else {
+                return;
+            };
+            let Some(w) = sw.windows.get(idx).map(|w| w.info.clone()) else {
+                return;
+            };
+            sw.remove_window_by_id(&w.id);
+            w
+        };
+        let empty = matches!(&self.active_mode, ActiveMode::Switcher(sw) if sw.windows.is_empty());
+        let _ = self.close_window(&win);
+        if empty {
+            self.last_switcher_commit = Some(Instant::now());
+            self.close_overlay();
+        } else {
+            self.needs_redraw = true;
+        }
+        self.titlebar_dirty = true;
+        self.dock_dirty = true;
+    }
+
     fn handle_switcher_click(&mut self) -> bool {
         let ActiveMode::Switcher(sw) = &self.active_mode else {
             return false;
@@ -1324,16 +1401,21 @@ impl AppState {
         } else {
             None
         };
-        let hit = pos
-            .and_then(|(px, py)| sw.hit_test(px, py))
-            .or(sw.hover_idx);
+        let hit = pos.and_then(|(px, py)| sw.hit_test(px, py)).or(sw.hover);
         let panel_rect = sw.panel_rect;
-        if let Some(idx) = hit {
-            if let ActiveMode::Switcher(sw) = &mut self.active_mode {
-                sw.selected = idx;
+        match hit {
+            Some(SwitcherHit::Close(idx)) => {
+                self.close_switcher_window_at(idx);
+                return true;
             }
-            self.commit_switcher();
-            return true;
+            Some(SwitcherHit::Card(idx)) => {
+                if let ActiveMode::Switcher(sw) = &mut self.active_mode {
+                    sw.selected = idx;
+                }
+                self.commit_switcher();
+                return true;
+            }
+            None => {}
         }
         if let (Some((px, py)), Some(panel)) = (pos, panel_rect) {
             if !panel.contains(px, py) {
@@ -1416,21 +1498,12 @@ impl AppState {
 
         match &self.active_mode {
             ActiveMode::None => {
-                self.last_super_tap = Some(now);
                 self.open_overview_or_apps(OverlayViewMode::Overview, qh, eq)?;
             }
             ActiveMode::Overview(ov) => {
-                let within_double = self
-                    .last_super_tap
-                    .map(|t| {
-                        now.duration_since(t) <= Duration::from_millis(self.config.double_tap_ms)
-                    })
-                    .unwrap_or(false);
-                if ov.mode == OverlayViewMode::Overview && within_double {
-                    self.last_super_tap = None;
+                if ov.mode == OverlayViewMode::Overview {
                     self.open_overview_or_apps(OverlayViewMode::AppGrid, qh, eq)?;
                 } else {
-                    self.last_super_tap = None;
                     self.close_overlay();
                 }
             }
@@ -1438,7 +1511,6 @@ impl AppState {
             | ActiveMode::Magnifier(_)
             | ActiveMode::Switcher(_)
             | ActiveMode::Settings(_) => {
-                self.last_super_tap = None;
                 self.close_overlay();
             }
         }
@@ -1562,9 +1634,14 @@ impl AppState {
                     }
                 }
                 KeyAction::Tab | KeyAction::ShiftTab => {
-                    let next = match st.tab {
-                        SettingsTab::General => SettingsTab::Shortcuts,
-                        SettingsTab::Shortcuts => SettingsTab::General,
+                    let forward = action == KeyAction::Tab;
+                    let next = match (st.tab, forward) {
+                        (SettingsTab::General, true) => SettingsTab::Shortcuts,
+                        (SettingsTab::Shortcuts, true) => SettingsTab::Wallpapers,
+                        (SettingsTab::Wallpapers, true) => SettingsTab::General,
+                        (SettingsTab::General, false) => SettingsTab::Wallpapers,
+                        (SettingsTab::Shortcuts, false) => SettingsTab::General,
+                        (SettingsTab::Wallpapers, false) => SettingsTab::Shortcuts,
                     };
                     st.set_tab(next);
                     self.needs_redraw = true;
@@ -1589,9 +1666,14 @@ impl AppState {
                         st.set_status(crate::i18n::tr("Язык обновлён", "Language updated"), false);
                         self.dock_dirty = true;
                     } else {
-                        let next = match st.tab {
-                            SettingsTab::General => SettingsTab::Shortcuts,
-                            SettingsTab::Shortcuts => SettingsTab::General,
+                        let forward = action == KeyAction::Right;
+                        let next = match (st.tab, forward) {
+                            (SettingsTab::General, true) => SettingsTab::Shortcuts,
+                            (SettingsTab::Shortcuts, true) => SettingsTab::Wallpapers,
+                            (SettingsTab::Wallpapers, true) => SettingsTab::General,
+                            (SettingsTab::General, false) => SettingsTab::Wallpapers,
+                            (SettingsTab::Shortcuts, false) => SettingsTab::General,
+                            (SettingsTab::Wallpapers, false) => SettingsTab::Shortcuts,
                         };
                         st.set_tab(next);
                     }
@@ -1601,6 +1683,7 @@ impl AppState {
                     let count = match st.tab {
                         SettingsTab::General => 1 + self.config.toggle_items().len(),
                         SettingsTab::Shortcuts => self.config.shortcuts.entries().len(),
+                        SettingsTab::Wallpapers => st.wpe_items.len(),
                     };
                     if count > 0 {
                         st.selected_idx = (st.selected_idx + 1).min(count - 1);
@@ -1645,6 +1728,12 @@ impl AppState {
                         if let Some((id, _, _)) = entries.get(st.selected_idx) {
                             st.start_recording((*id).to_string());
                             self.needs_redraw = true;
+                        }
+                    }
+                    SettingsTab::Wallpapers => {
+                        if let Some(it) = st.wpe_items.get(st.selected_idx) {
+                            let id = it.id.clone();
+                            self.apply_wpe_wallpaper(&id);
                         }
                     }
                 },
@@ -2084,12 +2173,18 @@ impl AppState {
             ActiveMode::None | ActiveMode::Magnifier(_) => {}
             ActiveMode::Switcher(sw) => {
                 if pressed {
-                    if let Some(idx) = sw.hit_test(px, py) {
-                        sw.selected = idx;
-                        self.commit_switcher();
-                    } else {
-                        self.last_switcher_commit = Some(Instant::now());
-                        self.close_overlay();
+                    match sw.hit_test(px, py) {
+                        Some(SwitcherHit::Close(idx)) => {
+                            self.close_switcher_window_at(idx);
+                        }
+                        Some(SwitcherHit::Card(idx)) => {
+                            sw.selected = idx;
+                            self.commit_switcher();
+                        }
+                        None => {
+                            self.last_switcher_commit = Some(Instant::now());
+                            self.close_overlay();
+                        }
                     }
                 }
             }
@@ -2140,9 +2235,47 @@ impl AppState {
                             st.start_recording(id);
                             self.needs_redraw = true;
                         }
+                        Some(SettingsHit::WpeSelect(id)) => {
+                            self.apply_wpe_wallpaper(&id);
+                        }
+                        Some(SettingsHit::WpeToggleSilent) => {
+                            self.config.wallpaper_engine.silent =
+                                !self.config.wallpaper_engine.silent;
+                            let _ = self.config.save();
+                            if self.config.wallpaper_engine.enabled
+                                && !self.config.wallpaper_engine.bg.is_empty()
+                            {
+                                let bg = self.config.wallpaper_engine.bg.clone();
+                                self.apply_wpe_wallpaper(&bg);
+                            } else {
+                                st.set_status(crate::i18n::tr("Сохранено", "Saved"), false);
+                                self.needs_redraw = true;
+                            }
+                        }
+                        Some(SettingsHit::WpeStop) => {
+                            self.stop_wpe_wallpaper();
+                        }
+                        Some(SettingsHit::WpeRefresh) => {
+                            st.refresh_wpe();
+                            st.set_status(crate::i18n::tr("Обновлено", "Refreshed"), false);
+                            self.needs_redraw = true;
+                        }
                         Some(SettingsHit::ResetDefaults) => match st.tab {
                             SettingsTab::General => self.reset_general_to_default(),
                             SettingsTab::Shortcuts => self.reset_shortcuts_to_default(),
+                            SettingsTab::Wallpapers => {
+                                self.config.wallpaper_engine =
+                                    crate::config::WallpaperEngineConfig::default();
+                                let _ = self.config.save();
+                                let _ = crate::wallpaper_engine::stop_wallpaper();
+                                self.wallpaper_cache.set_wpe_bg(None);
+                                self.reusable_overview_bg = None;
+                                st.set_status(
+                                    crate::i18n::tr("Сброшено по умолчанию", "Reset to defaults"),
+                                    false,
+                                );
+                                self.needs_redraw = true;
+                            }
                         },
                         None => {
                             let inside = st.panel_rect.map(|r| r.contains(px, py)).unwrap_or(false);
@@ -2435,14 +2568,19 @@ impl AppState {
                         }
                         DockHit::AppsLauncher => {
                             ov.dock.close_context_menu();
-                            ov.mode = match ov.mode {
-                                OverlayViewMode::Overview => OverlayViewMode::AppGrid,
-                                OverlayViewMode::AppGrid => OverlayViewMode::Overview,
-                            };
-                            ov.search_query.clear();
-                            ov.selected_index = 0;
-                            ov.scroll_y = 0.0;
-                            self.needs_redraw = true;
+                            if ov.mode == OverlayViewMode::AppGrid && ov.opened_directly_to_apps {
+                                self.close_overlay();
+                            } else {
+                                ov.mode = match ov.mode {
+                                    OverlayViewMode::Overview => OverlayViewMode::AppGrid,
+                                    OverlayViewMode::AppGrid => OverlayViewMode::Overview,
+                                };
+                                ov.viewing_hidden_folder = false;
+                                ov.search_query.clear();
+                                ov.selected_index = 0;
+                                ov.scroll_y = 0.0;
+                                self.needs_redraw = true;
+                            }
                         }
                         DockHit::Settings => {
                             self.pending_open_settings = true;
@@ -2486,6 +2624,11 @@ impl AppState {
                         let c1 = ov.dock.close_context_menu();
                         let c2 = ov.close_app_menu();
                         if c1 || c2 {
+                            self.needs_redraw = true;
+                        } else if ov.viewing_hidden_folder {
+                            ov.viewing_hidden_folder = false;
+                            ov.selected_index = 0;
+                            ov.scroll_y = 0.0;
                             self.needs_redraw = true;
                         } else {
                             self.close_overlay();
@@ -2868,6 +3011,21 @@ impl AppState {
                     Err(e) => IpcResponse::err(e),
                 }
             }
+            IpcCommand::WallpaperReload => {
+                let fresh = Config::load();
+                self.config.wallpaper_engine = fresh.wallpaper_engine;
+                let hint = if self.config.wallpaper_engine.enabled
+                    && !self.config.wallpaper_engine.bg.is_empty()
+                {
+                    Some(self.config.wallpaper_engine.bg.clone())
+                } else {
+                    None
+                };
+                self.wallpaper_cache.set_wpe_bg(hint);
+                self.wallpaper_cache.invalidate();
+                self.reusable_overview_bg = None;
+                IpcResponse::ok_msg("wallpaper reloaded")
+            }
             IpcCommand::Status => {
                 let win_count = self.current_windows().len();
                 IpcResponse::ok_data(json!({
@@ -2961,8 +3119,37 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             16.0 / 10.0
         };
 
+    // Launch configured Wallpaper Engine background if enabled and not already running.
+    if state.config.wallpaper_engine.enabled && !state.config.wallpaper_engine.bg.is_empty() {
+        let wpe_bg = state.config.wallpaper_engine.bg.clone();
+        state.wallpaper_cache.set_wpe_bg(Some(wpe_bg.clone()));
+        if crate::wallpaper_engine::detect_running_bg(None).is_none()
+            && crate::wallpaper_engine::is_installed()
+        {
+            let mons: Vec<String> = state
+                .outputs
+                .iter()
+                .map(|o| o.name.clone())
+                .filter(|n| !n.is_empty())
+                .collect();
+            let fps = state.config.wallpaper_engine.fps;
+            let silent = state.config.wallpaper_engine.silent;
+            let extra = state.config.wallpaper_engine.extra_args.clone();
+            std::thread::spawn(move || {
+                let _ =
+                    crate::wallpaper_engine::apply_wallpaper(&wpe_bg, &mons, fps, silent, &extra);
+            });
+        }
+    }
+
     // Prewarm wallpaper derivatives and app icons on a background thread.
     let wall_cfg = state.config.wallpaper_path.clone();
+    let wpe_hint =
+        if state.config.wallpaper_engine.enabled && !state.config.wallpaper_engine.bg.is_empty() {
+            Some(state.config.wallpaper_engine.bg.clone())
+        } else {
+            None
+        };
     let icon_names: Vec<String> = state
         .apps
         .apps()
@@ -2972,7 +3159,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     state.prewarm_rx = Some(rx);
     std::thread::spawn(move || {
-        let wallpaper = WallpaperCache::prewarm_assets(wall_cfg, prewarm_aspect);
+        let wallpaper = WallpaperCache::prewarm_assets(wall_cfg, wpe_hint, prewarm_aspect);
         let icons = IconCache::prewarm_for_icons(icon_names, 64);
         let _ = tx.send(PrewarmResult { wallpaper, icons });
     });

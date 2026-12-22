@@ -558,22 +558,36 @@ inc_repl = """#include "globals.hpp"
 static bool isStrawhatCsdWindow(PHLWINDOW window) {
     if (!window)
         return true;
+
+    std::string app = window->metadata().appID();
+    std::transform(app.begin(), app.end(), app.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    if (app == "com.obsproject.studio" || app == "obs" || app == "opencode" || app.rfind("ai.opencode.", 0) == 0)
+        return false;
+
     const auto& backend = window->backend();
     if (backend.traits().suggestsNoBorder)
         return true;
 
-    std::string app = window->metadata().appID();
-    std::transform(app.begin(), app.end(), app.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-    static const char* kCsdTokens[] = {
-        "brave", "firefox", "zen", "librewolf", "floorp", "waterfox",
-        "chromium", "chrome", "vivaldi", "opera", "edge",
-        "code", "cursor", "windsurf", "zed",
-        "discord", "vesktop", "armcord", "webcord",
-        "telegram", "obsidian", "spotify", "slack", "element", "signal",
+    static const char* kCsdExact[] = {
+        "code", "code-oss", "code-insiders", "code-url-handler", "vscodium", "codium",
+        "zen", "zen-browser", "app.zen_browser.zen",
+        "zed", "dev.zed.zed",
         "steam", "lutris", "heroic",
-        "org.gnome.", "gnome-", "org.cachyos.",
-        "nautilus", "gedit",
-        "bottles", "flatseal", "loupe", "evince", "papers",
+        "nautilus", "gedit", "bottles", "flatseal", "loupe", "evince", "papers",
+        "obsidian", "slack", "element", "signal",
+        "discord", "vesktop", "armcord", "webcord",
+        "linux-wallpaperengine",
+    };
+    for (const char* ex : kCsdExact) {
+        if (app == ex)
+            return true;
+    }
+
+    static const char* kCsdTokens[] = {
+        "brave", "firefox", "librewolf", "floorp", "waterfox",
+        "chromium", "google-chrome", "vivaldi", "opera", "microsoft-edge", "msedge",
+        "cursor", "windsurf", "spotify",
+        "org.telegram.", "org.gnome.", "gnome-", "org.cachyos.",
     };
     for (const char* tok : kCsdTokens) {
         if (app.find(tok) != std::string::npos)
@@ -584,23 +598,30 @@ static bool isStrawhatCsdWindow(PHLWINDOW window) {
     if (pid > 0) {
         std::ifstream f("/proc/" + std::to_string(pid) + "/maps");
         if (f.is_open()) {
+            bool hasQt = false;
+            bool hasStrictCsd = false;
+            bool hasElectron = false;
             std::string line;
             while (std::getline(f, line)) {
                 std::transform(line.begin(), line.end(), line.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                if (line.find("libqt5") != std::string::npos || line.find("libqt6") != std::string::npos)
+                    hasQt = true;
                 if (line.find("libadwaita") != std::string::npos ||
                     line.find("libhandy") != std::string::npos ||
                     line.find("libxul") != std::string::npos ||
-                    line.find("chromium") != std::string::npos ||
-                    line.find("electron") != std::string::npos ||
-                    line.find("libcef") != std::string::npos ||
                     line.find("/brave") != std::string::npos ||
                     line.find("/chrome") != std::string::npos ||
                     line.find("/vivaldi") != std::string::npos ||
                     line.find("/opera") != std::string::npos ||
                     line.find("/msedge") != std::string::npos) {
-                    return true;
+                    hasStrictCsd = true;
+                    break;
                 }
+                if (line.find("chromium") != std::string::npos || line.find("electron") != std::string::npos)
+                    hasElectron = true;
             }
+            if (hasStrictCsd || (hasElectron && !hasQt))
+                return true;
         }
     }
     return false;
