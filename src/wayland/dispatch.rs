@@ -604,7 +604,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                             Err(()) => {
                                 if let ActiveMode::Settings(st) = &mut state.active_mode {
                                     st.cancel_recording();
-                                    st.set_status("Отменено", false);
+                                    st.set_status(crate::i18n::tr("Отменено", "Cancelled"), false);
                                     state.needs_redraw = true;
                                 }
                             }

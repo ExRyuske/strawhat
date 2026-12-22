@@ -655,7 +655,10 @@ impl DockState {
             },
         );
         if l_hovered {
-            hovered_tip = Some((l_rect.x + l_rect.w * 0.5, "Приложения".to_string()));
+            hovered_tip = Some((
+                l_rect.x + l_rect.w * 0.5,
+                crate::i18n::tr("Приложения", "Applications").to_string(),
+            ));
         }
         self.hit_regions.push((l_rect, l_hit));
         cx += slot_w + gap;
@@ -689,7 +692,10 @@ impl DockState {
             theme::text(),
         );
         if s_hovered {
-            hovered_tip = Some((s_rect.x + s_rect.w * 0.5, "Настройки".to_string()));
+            hovered_tip = Some((
+                s_rect.x + s_rect.w * 0.5,
+                crate::i18n::tr("Настройки", "Settings").to_string(),
+            ));
         }
         self.hit_regions.push((s_rect, s_hit));
 
@@ -699,23 +705,23 @@ impl DockState {
                 let mut rows: Vec<(String, DockHit, bool)> = Vec::new();
                 rows.push((
                     if item.pinned {
-                        "Открепить от панели".to_string()
+                        crate::i18n::tr("Открепить от панели", "Unpin from dock").to_string()
                     } else {
-                        "Закрепить в панели".to_string()
+                        crate::i18n::tr("Закрепить в панели", "Pin to dock").to_string()
                     },
                     DockHit::MenuPin(menu.item_idx),
                     false,
                 ));
                 if item.desktop_id.is_some() {
                     rows.push((
-                        "Новое окно".to_string(),
+                        crate::i18n::tr("Новое окно", "New window").to_string(),
                         DockHit::MenuNewWindow(menu.item_idx),
                         false,
                     ));
                 }
                 if !item.window_ids.is_empty() {
                     rows.push((
-                        "Закрыть".to_string(),
+                        crate::i18n::tr("Закрыть", "Close").to_string(),
                         DockHit::MenuClose(menu.item_idx),
                         true,
                     ));

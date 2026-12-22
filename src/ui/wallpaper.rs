@@ -3,8 +3,18 @@ use crate::ui::draw::{crop_and_tint_wallpaper, downscale_blur_pixmap};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+
+pub struct PrewarmedWallpaper {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    pixmap: Pixmap,
+    aspect_milli: u32,
+    blur: Option<Pixmap>,
+    center: Option<Pixmap>,
+    dim: Option<Pixmap>,
+}
 
 pub struct WallpaperCache {
     cached_path: Option<PathBuf>,
@@ -14,6 +24,8 @@ pub struct WallpaperCache {
     cached_center: Option<Pixmap>,
     cached_dim: Option<Pixmap>,
     cached_blur: Option<Pixmap>,
+    wall_gen: u64,
+    last_resolve_check: Option<Instant>,
     configured_path: Option<PathBuf>,
 }
 
@@ -27,12 +39,56 @@ impl WallpaperCache {
             cached_center: None,
             cached_dim: None,
             cached_blur: None,
+            wall_gen: 0,
+            last_resolve_check: None,
             configured_path,
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.wall_gen
+    }
+
+    pub fn prewarm_assets(
+        configured_path: Option<PathBuf>,
+        aspect: f32,
+    ) -> Option<PrewarmedWallpaper> {
+        let mut tmp = Self::new(configured_path);
+        let (blur, center, dim) = tmp.get_overview_assets(aspect);
+        Some(PrewarmedWallpaper {
+            path: tmp.cached_path?,
+            mtime: tmp.cached_mtime,
+            pixmap: tmp.cached_pixmap?,
+            aspect_milli: tmp.cached_aspect_milli,
+            blur,
+            center,
+            dim,
+        })
+    }
+
+    pub fn apply_prewarmed(&mut self, pre: PrewarmedWallpaper) {
+        self.cached_path = Some(pre.path);
+        self.cached_mtime = pre.mtime;
+        self.cached_pixmap = Some(pre.pixmap);
+        self.cached_aspect_milli = pre.aspect_milli;
+        self.cached_blur = pre.blur;
+        self.cached_center = pre.center;
+        self.cached_dim = pre.dim;
+        self.wall_gen = self.wall_gen.wrapping_add(1);
+        self.last_resolve_check = Some(Instant::now());
+    }
+
     pub fn get(&mut self) -> Option<Pixmap> {
+        if self.cached_path.is_some()
+            && self
+                .last_resolve_check
+                .map(|t| t.elapsed() < Duration::from_secs(5))
+                .unwrap_or(false)
+        {
+            return self.cached_pixmap.clone();
+        }
         let path = self.resolve_wallpaper_path()?;
+        self.last_resolve_check = Some(Instant::now());
         let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
         if self.cached_path.as_deref() == Some(path.as_path()) && self.cached_mtime == mtime {
             return self.cached_pixmap.clone();
@@ -45,6 +101,7 @@ impl WallpaperCache {
         self.cached_center = None;
         self.cached_dim = None;
         self.cached_blur = None;
+        self.wall_gen = self.wall_gen.wrapping_add(1);
         pm
     }
 

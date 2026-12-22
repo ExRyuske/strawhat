@@ -32,7 +32,7 @@ pub struct AppRegistry {
 
 impl AppRegistry {
     pub fn new() -> Self {
-        let lang = detect_lang_prefix();
+        let lang = crate::i18n::app_lang_code().to_string();
         let mut reg = Self {
             apps: Vec::new(),
             last_mtimes: HashMap::new(),
@@ -40,6 +40,14 @@ impl AppRegistry {
         };
         reg.refresh_if_needed();
         reg
+    }
+
+    pub fn set_lang(&mut self, lang: &str) {
+        if self.lang != lang {
+            self.lang = lang.to_string();
+            self.last_mtimes.clear();
+            self.refresh_if_needed();
+        }
     }
 
     pub fn apps(&self) -> &[DesktopApp] {
@@ -145,27 +153,6 @@ impl AppRegistry {
     pub fn icon_name_for_window(&self, app_id: &str) -> Option<&str> {
         self.find_for_window(app_id).and_then(|a| a.icon.as_deref())
     }
-}
-
-fn detect_lang_prefix() -> String {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
-                let base = trimmed
-                    .split('.')
-                    .next()
-                    .unwrap_or(trimmed)
-                    .split('_')
-                    .next()
-                    .unwrap_or(trimmed);
-                if !base.is_empty() {
-                    return base.to_lowercase();
-                }
-            }
-        }
-    }
-    "en".to_string()
 }
 
 pub fn app_dirs() -> Vec<PathBuf> {

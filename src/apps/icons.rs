@@ -5,42 +5,77 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
+pub struct PrewarmedIcons {
+    pub cache: HashMap<(String, u32), Option<Pixmap>>,
+    pub paths: HashMap<(String, bool), Option<PathBuf>>,
+}
+
 pub struct IconCache {
     cache: HashMap<(String, u32), Option<Pixmap>>,
     path_cache: HashMap<(String, bool), Option<PathBuf>>,
-    search_roots: Vec<PathBuf>,
+    leaf_dirs_hi: Vec<PathBuf>,
+    leaf_dirs_lo: Vec<PathBuf>,
 }
 
 impl IconCache {
     pub fn new() -> Self {
+        let search_roots = build_icon_roots();
+        Self::with_roots(search_roots)
+    }
+
+    fn with_roots(search_roots: Vec<PathBuf>) -> Self {
+        let leaf_dirs_hi = build_leaf_dirs(&search_roots, true);
+        let leaf_dirs_lo = build_leaf_dirs(&search_roots, false);
         Self {
             cache: HashMap::new(),
             path_cache: HashMap::new(),
-            search_roots: build_icon_roots(),
+            leaf_dirs_hi,
+            leaf_dirs_lo,
         }
     }
 
-    #[cfg(test)]
-    fn with_roots(search_roots: Vec<PathBuf>) -> Self {
-        Self {
-            cache: HashMap::new(),
-            path_cache: HashMap::new(),
-            search_roots,
+    pub fn prewarm_for_icons(icon_names: Vec<String>, size: u32) -> PrewarmedIcons {
+        let mut tmp = Self::new();
+        let mut seen = HashSet::new();
+        for name in icon_names {
+            if seen.insert(name.clone()) {
+                let _ = tmp.get(&name, size);
+            }
+        }
+        PrewarmedIcons {
+            cache: tmp.cache,
+            paths: tmp.path_cache,
+        }
+    }
+
+    pub fn merge_prewarmed(&mut self, pre: PrewarmedIcons) {
+        for (k, v) in pre.paths {
+            self.path_cache.entry(k).or_insert(v);
+        }
+        for (k, v) in pre.cache {
+            self.cache.entry(k).or_insert(v);
         }
     }
 
     pub fn get(&mut self, icon_name: &str, size: u32) -> Option<&Pixmap> {
-        let key = (icon_name.to_string(), size);
+        let bucket = if size <= 64 {
+            64
+        } else if size <= 128 {
+            128
+        } else {
+            192
+        };
+        let key = (icon_name.to_string(), bucket);
         if !self.cache.contains_key(&key) {
-            let path_key = (icon_name.to_string(), size >= 48);
+            let path_key = (icon_name.to_string(), bucket >= 48);
             let path = if let Some(cached) = self.path_cache.get(&path_key) {
                 cached.clone()
             } else {
-                let resolved = self.resolve_path(icon_name, size);
+                let resolved = self.resolve_path(icon_name, bucket);
                 self.path_cache.insert(path_key, resolved.clone());
                 resolved
             };
-            let loaded = path.and_then(|p| load_icon_pixmap(&p, size));
+            let loaded = path.and_then(|p| load_icon_pixmap(&p, bucket));
             self.cache.insert(key.clone(), loaded);
         }
         self.cache.get(&key).and_then(Option::as_ref)
@@ -81,113 +116,117 @@ impl IconCache {
             }
         }
 
-        let preferred_sizes: &[&str] = if target_size >= 48 {
-            &[
-                "scalable",
-                "256x256",
-                "128x128",
-                "64x64",
-                "96x96",
-                "48x48",
-                "512x512",
-                "32x32",
-                "24x24",
-                "16x16",
-                "1024x1024",
-            ]
+        let leaf_dirs = if target_size >= 48 {
+            &self.leaf_dirs_hi
         } else {
-            &[
-                "scalable", "48x48", "32x32", "64x64", "24x24", "128x128", "256x256", "512x512",
-                "96x96", "22x22", "16x16",
-            ]
+            &self.leaf_dirs_lo
         };
-        let alt_sizes: &[&str] = &[
-            "scalable", "48", "64", "32", "128", "256", "512", "96", "24", "22", "16", "symbolic",
-        ];
-        let categories = [
-            "apps",
-            "devices",
-            "categories",
-            "mimetypes",
-            "places",
-            "actions",
-            "status",
-        ];
-
         for s in &stems {
-            // Check icon theme hierarchies + flat pixmap/icon roots
-            for root in &self.search_roots {
-                if !root.is_dir() {
-                    continue;
-                }
-                // Direct flat file check (pixmaps, ~/.icons, /usr/share/icons)
+            for dir in leaf_dirs {
                 for ext in ["svg", "png"] {
-                    let flat = root.join(format!("{s}.{ext}"));
-                    if flat.is_file() {
-                        return Some(flat);
-                    }
-                }
-                if root.ends_with("pixmaps") {
-                    continue;
-                }
-                // Standard <size>/<category>/<name>.<ext>
-                for sz in preferred_sizes {
-                    for cat in categories {
-                        for ext in ["svg", "png"] {
-                            let cand = root.join(sz).join(cat).join(format!("{s}.{ext}"));
-                            if cand.is_file() {
-                                return Some(cand);
-                            }
-                        }
-                    }
-                }
-                // Breeze / Papirus <category>/<size>/<name>.<ext>
-                for cat in categories {
-                    for sz in alt_sizes {
-                        for ext in ["svg", "png"] {
-                            let cand = root.join(cat).join(sz).join(format!("{s}.{ext}"));
-                            if cand.is_file() {
-                                return Some(cand);
-                            }
-                        }
-                    }
-                }
-                // Any remaining numeric/scaled folders (e.g. 64x64@2x, 256x256@2x)
-                if let Ok(entries) = fs::read_dir(root) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if !p.is_dir() {
-                            continue;
-                        }
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if name == "scalable"
-                            || name.starts_with("1024")
-                            || name.starts_with("512")
-                            || name.starts_with("256")
-                            || name.starts_with("128")
-                            || name.starts_with("96")
-                            || name.starts_with("64")
-                            || name.starts_with("48")
-                            || name.starts_with("32")
-                            || name.starts_with("24")
-                            || name.starts_with("22")
-                            || name.starts_with("16")
-                        {
-                            for cat in categories {
-                                for ext in ["svg", "png"] {
-                                    let cand = p.join(cat).join(format!("{s}.{ext}"));
-                                    if cand.is_file() {
-                                        return Some(cand);
-                                    }
-                                }
-                            }
-                        }
+                    let cand = dir.join(format!("{s}.{ext}"));
+                    if cand.is_file() {
+                        return Some(cand);
                     }
                 }
             }
         }
         None
     }
+}
+
+fn build_leaf_dirs(search_roots: &[PathBuf], prefer_hi: bool) -> Vec<PathBuf> {
+    let preferred_sizes: &[&str] = if prefer_hi {
+        &[
+            "scalable",
+            "256x256",
+            "128x128",
+            "64x64",
+            "96x96",
+            "48x48",
+            "512x512",
+            "32x32",
+            "24x24",
+            "16x16",
+            "1024x1024",
+        ]
+    } else {
+        &[
+            "scalable", "48x48", "32x32", "64x64", "24x24", "128x128", "256x256", "512x512",
+            "96x96", "22x22", "16x16",
+        ]
+    };
+    let alt_sizes: &[&str] = &[
+        "scalable", "48", "64", "32", "128", "256", "512", "96", "24", "22", "16", "symbolic",
+    ];
+    let categories = [
+        "apps",
+        "devices",
+        "categories",
+        "mimetypes",
+        "places",
+        "actions",
+        "status",
+    ];
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_dir = |p: PathBuf| {
+        if p.is_dir() && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+
+    for root in search_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        // Direct flat file check (pixmaps, ~/.icons, /usr/share/icons)
+        push_dir(root.clone());
+        if root.ends_with("pixmaps") {
+            continue;
+        }
+        // Standard <size>/<category>
+        for sz in preferred_sizes {
+            for cat in categories {
+                push_dir(root.join(sz).join(cat));
+            }
+        }
+        // Breeze / Papirus <category>/<size>
+        for cat in categories {
+            for sz in alt_sizes {
+                push_dir(root.join(cat).join(sz));
+            }
+        }
+        // Any remaining numeric/scaled folders (e.g. 64x64@2x, 256x256@2x)
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == "scalable"
+                    || name.starts_with("1024")
+                    || name.starts_with("512")
+                    || name.starts_with("256")
+                    || name.starts_with("128")
+                    || name.starts_with("96")
+                    || name.starts_with("64")
+                    || name.starts_with("48")
+                    || name.starts_with("32")
+                    || name.starts_with("24")
+                    || name.starts_with("22")
+                    || name.starts_with("16")
+                {
+                    for cat in categories {
+                        push_dir(p.join(cat));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn config_home() -> PathBuf {

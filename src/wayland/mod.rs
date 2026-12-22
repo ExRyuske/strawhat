@@ -14,7 +14,7 @@ use surface::{
     WlrCapJob, WlrToplevelEntry,
 };
 
-use crate::apps::icons::IconCache;
+use crate::apps::icons::{IconCache, PrewarmedIcons};
 use crate::apps::{launch_app, AppRegistry, DesktopApp};
 use crate::compositor::{
     detect_backend, CompositorBackend, MonitorInfo, WindowInfo, WorkspaceInfo,
@@ -27,14 +27,14 @@ use crate::ocr::{notify_ocr, run_ocr};
 use crate::ui::dock::{DockHit, DockItem, DockState};
 use crate::ui::draw::{fill_rect, TextRenderer};
 use crate::ui::overview::{
-    ease_out_cubic, ease_out_quart, ease_out_quint, DraggedWindow, HitTarget, OverlayViewMode,
-    OverviewState, OverviewWindow, RectF,
+    build_overview_bg_pixmap, ease_out_cubic, ease_out_quart, ease_out_quint, DraggedWindow,
+    HitTarget, OverlayViewMode, OverviewState, OverviewWindow, RectF,
 };
 use crate::ui::screenshot::{ScreenshotState, ScreenshotTool, ToolbarHit};
-use crate::ui::settings::{SettingsHit, SettingsState};
+use crate::ui::settings::{SettingsHit, SettingsState, SettingsTab};
 use crate::ui::switcher::{SwitcherState, SwitcherWindow};
 use crate::ui::titlebar::{render_snap_preview, window_has_csd, TitlebarHit, TitlebarState};
-use crate::ui::wallpaper::WallpaperCache;
+use crate::ui::wallpaper::{PrewarmedWallpaper, WallpaperCache};
 use crate::wayland::capture::{
     convert_shm_to_pixmap, crop_pixmap, encode_png_opaque, notify_screenshot,
     pick_preferred_shm_format, save_screenshot_file,
@@ -102,6 +102,12 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 
 type WorkArea = (i32, i32, i32, i32);
 type PendingSnapPreview = Option<(SnapState, WorkArea)>;
+type CachedOverviewBg = (u32, u32, crate::ui::theme::SystemPalette, u64, Pixmap);
+
+struct PrewarmResult {
+    wallpaper: Option<PrewarmedWallpaper>,
+    icons: PrewarmedIcons,
+}
 
 struct AppState {
     config: Config,
@@ -191,6 +197,12 @@ struct AppState {
     pending_open_settings: bool,
     hypr_events: Option<UnixStream>,
     hypr_event_buf: String,
+    last_active_hypr_addr: Option<String>,
+    reusable_overlay_buffers: Option<DoubleBuffer>,
+    reusable_overlay_scratch: Option<Pixmap>,
+    reusable_overview_bg: Option<CachedOverviewBg>,
+    reusable_overview_stage: Option<Pixmap>,
+    prewarm_rx: Option<std::sync::mpsc::Receiver<PrewarmResult>>,
     pending_snap_preview: Option<PendingSnapPreview>,
     needs_redraw: bool,
     anim_start: Option<Instant>,
@@ -207,6 +219,7 @@ struct AppState {
 
 impl AppState {
     fn new(mut config: Config) -> Self {
+        crate::i18n::set_language(&config.language);
         let compositor_backend = detect_backend();
         let wm = WindowManagerState::new(config.snap_gap);
         let mut zoom = ZoomController::new(config.zoom_step, config.zoom_max);
@@ -316,6 +329,12 @@ impl AppState {
             pending_open_settings: false,
             hypr_events: open_hypr_socket2(),
             hypr_event_buf: String::new(),
+            last_active_hypr_addr: None,
+            reusable_overlay_buffers: None,
+            reusable_overlay_scratch: None,
+            reusable_overview_bg: None,
+            reusable_overview_stage: None,
+            prewarm_rx: None,
             pending_snap_preview: None,
             needs_redraw: false,
             anim_start: None,
@@ -527,12 +546,29 @@ impl AppState {
     fn close_overlay(&mut self) {
         self.cancel_async_toplevel_captures();
         self.kb.clear_held();
-        self.active_mode = ActiveMode::None;
+        let prev_mode = std::mem::replace(&mut self.active_mode, ActiveMode::None);
+        if let ActiveMode::Overview(mut ov) = prev_mode {
+            let (bg, stage) = ov.take_reusable_caches();
+            if let Some(bg_pm) = bg {
+                self.reusable_overview_bg = Some((
+                    bg_pm.width(),
+                    bg_pm.height(),
+                    crate::ui::theme::current(),
+                    self.wallpaper_cache.generation(),
+                    bg_pm,
+                ));
+            }
+            if stage.is_some() {
+                self.reusable_overview_stage = stage;
+            }
+        }
         self.anim_start = None;
         self.ws_anim_start = None;
         self.needs_redraw = false;
         if let Some(ov) = self.overlay.take() {
-            ov.destroy();
+            let (bufs, scratch) = ov.into_reusable();
+            self.reusable_overlay_buffers = Some(bufs);
+            self.reusable_overlay_scratch = scratch;
         }
         self.pointer_surface = PointerSurface::None;
         self.titlebar_dirty = true;
@@ -560,6 +596,8 @@ impl AppState {
         };
         let mut buf = [0u8; 4096];
         let mut closed_ids: Vec<String> = Vec::new();
+        let mut urgent_addrs: Vec<String> = Vec::new();
+        let mut activated_addr: Option<Option<String>> = None;
         loop {
             match stream.read(&mut buf) {
                 Ok(0) => {
@@ -583,6 +621,30 @@ impl AppState {
                                 closed_ids.push(norm);
                             }
                         }
+                        if let Some(raw_addr) = line.strip_prefix("urgent>>") {
+                            let addr = raw_addr.trim();
+                            if !addr.is_empty() {
+                                let norm = if addr.starts_with("0x") {
+                                    addr.to_string()
+                                } else {
+                                    format!("0x{addr}")
+                                };
+                                urgent_addrs.push(norm);
+                            }
+                        }
+                        if let Some(raw_addr) = line.strip_prefix("activewindowv2>>") {
+                            let addr = raw_addr.trim();
+                            if addr.is_empty() {
+                                activated_addr = Some(None);
+                            } else {
+                                let norm = if addr.starts_with("0x") {
+                                    addr.to_string()
+                                } else {
+                                    format!("0x{addr}")
+                                };
+                                activated_addr = Some(Some(norm));
+                            }
+                        }
                         if line.starts_with("configreloaded>>") {
                             crate::ui::theme::invalidate_theme_cache();
                         }
@@ -601,6 +663,56 @@ impl AppState {
         }
         for id in closed_ids {
             self.on_window_closed_external(&id);
+        }
+        if self.config.focus_on_activate
+            && !urgent_addrs.is_empty()
+            && matches!(self.active_mode, ActiveMode::None)
+            && self.titlebar_drag.is_none()
+        {
+            let wins = self.current_windows();
+            let active_ws = self
+                .current_workspaces(&wins)
+                .into_iter()
+                .find(|w| w.active)
+                .map(|w| w.id)
+                .unwrap_or_else(|| "1".to_string());
+            for addr in urgent_addrs {
+                if let Some(win) = wins.iter().find(|w| w.id.eq_ignore_ascii_case(&addr)) {
+                    if win.minimized {
+                        let fallback_ws = self
+                            .wm
+                            .origin_workspace(&win.id)
+                            .map(String::from)
+                            .unwrap_or_else(|| active_ws.clone());
+                        let _ = self.wm.restore_if_minimized(
+                            self.compositor_backend.as_ref(),
+                            win,
+                            &fallback_ws,
+                        );
+                    } else {
+                        let _ = self.compositor_backend.focus_window(&win.id);
+                    }
+                    self.last_active_hypr_addr = Some(win.id.clone());
+                }
+            }
+        }
+        match activated_addr {
+            Some(Some(addr)) => {
+                let changed = self.last_active_hypr_addr.as_deref() != Some(addr.as_str());
+                self.last_active_hypr_addr = Some(addr.clone());
+                if changed
+                    && self.config.focus_on_activate
+                    && self.config.window_mode == "floating"
+                    && matches!(self.active_mode, ActiveMode::None)
+                    && self.titlebar_drag.is_none()
+                {
+                    let _ = self.compositor_backend.bring_window_to_top(&addr);
+                }
+            }
+            Some(None) => {
+                self.last_active_hypr_addr = None;
+            }
+            None => {}
         }
     }
 
@@ -638,7 +750,7 @@ impl AppState {
             })
             .unwrap_or((1280, 800));
         use zwlr_layer_surface_v1::Anchor;
-        self.overlay = Some(LayerSurfaceBuf::create(
+        let mut surf = LayerSurfaceBuf::create(
             &compositor,
             &layer_shell,
             self.viewporter.as_ref(),
@@ -657,7 +769,13 @@ impl AppState {
             fallback_h,
             initial_scale,
             qh,
-        ));
+        );
+        if let Some(bufs) = self.reusable_overlay_buffers.take() {
+            surf.attach_reusable(bufs, self.reusable_overlay_scratch.take());
+        } else if self.reusable_overlay_scratch.is_some() {
+            surf.scratch = self.reusable_overlay_scratch.take();
+        }
+        self.overlay = Some(surf);
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             let _ = eq.roundtrip(self);
@@ -696,20 +814,24 @@ impl AppState {
             return Ok(());
         }
 
-        let monitor_aspect = self
-            .compositor_backend
-            .monitors()
-            .into_iter()
-            .find(|m| m.focused)
-            .or_else(|| self.compositor_backend.monitors().into_iter().next())
-            .map(|m| m.width.max(1) as f32 / m.height.max(1) as f32)
-            .or_else(|| {
-                self.active_output_index().map(|i| {
-                    let o = &self.outputs[i];
-                    o.width.max(1) as f32 / o.height.max(1) as f32
+        let monitor_aspect = if self.outputs.len() == 1 {
+            let o = &self.outputs[0];
+            o.width.max(1) as f32 / o.height.max(1) as f32
+        } else {
+            self.compositor_backend
+                .monitors()
+                .into_iter()
+                .find(|m| m.focused)
+                .or_else(|| self.compositor_backend.monitors().into_iter().next())
+                .map(|m| m.width.max(1) as f32 / m.height.max(1) as f32)
+                .or_else(|| {
+                    self.active_output_index().map(|i| {
+                        let o = &self.outputs[i];
+                        o.width.max(1) as f32 / o.height.max(1) as f32
+                    })
                 })
-            })
-            .unwrap_or(16.0 / 10.0);
+                .unwrap_or(16.0 / 10.0)
+        };
 
         let raw_windows = self.current_windows();
         let workspaces = self.current_workspaces(&raw_windows);
@@ -801,6 +923,22 @@ impl AppState {
             workspaces,
             monitor_aspect,
         );
+        let (ov_pw, ov_ph) = self
+            .overlay
+            .as_ref()
+            .map(|o| o.physical_size())
+            .unwrap_or((0, 0));
+        let cur_pal = crate::ui::theme::current();
+        let cur_wgen = self.wallpaper_cache.generation();
+        let reusable_bg = self.reusable_overview_bg.take().and_then(|entry| {
+            if entry.0 == ov_pw && entry.1 == ov_ph && entry.2 == cur_pal && entry.3 == cur_wgen {
+                Some(entry.4)
+            } else {
+                None
+            }
+        });
+        let reusable_stage = self.reusable_overview_stage.take();
+        ov_state.install_reusable_caches(reusable_bg, reusable_stage);
         ov_state.hidden_apps = self.config.hidden_apps.clone();
         let raw_wins_for_dock: Vec<WindowInfo> =
             ov_state.windows.iter().map(|w| w.info.clone()).collect();
@@ -848,12 +986,94 @@ impl AppState {
             if let ActiveMode::Settings(st) = &mut self.active_mode {
                 st.cancel_recording();
                 match (save_res, apply_res) {
-                    (Ok(()), Ok(())) => st.set_status(format!("Сохранено: {binding}"), false),
-                    (Err(e), _) | (_, Err(e)) => st.set_status(format!("Ошибка: {e}"), true),
+                    (Ok(()), Ok(())) => st.set_status(
+                        format!("{}: {binding}", crate::i18n::tr("Сохранено", "Saved")),
+                        false,
+                    ),
+                    (Err(e), _) | (_, Err(e)) => {
+                        st.set_status(format!("{}: {e}", crate::i18n::tr("Ошибка", "Error")), true)
+                    }
                 }
             }
             self.needs_redraw = true;
         }
+    }
+
+    fn apply_toggle_setting(&mut self, id: &str) {
+        let Some(new_val) = self.config.toggle_by_id(id) else {
+            return;
+        };
+        let save_res = self.config.save();
+        let mut apply_res: Result<(), String> = Ok(());
+        match id {
+            "floating_mode" | "window_titlebar" | "opaque_windows" | "focus_on_activate" => {
+                apply_res = crate::setup::apply_and_reload_config(&self.config);
+                self.titlebar_dirty = true;
+                self.dock_dirty = true;
+            }
+            "dock_enabled" => {
+                self.dock_dirty = true;
+            }
+            "dock_autohide" => {
+                let target = if new_val { 0.0 } else { 1.0 };
+                self.dock_anim_start = None;
+                self.dock_progress = target;
+                self.dock_target = target;
+                self.dock_hide_at = None;
+                self.dock_dirty = true;
+                self.dock_needs_render = true;
+            }
+            "follow_system_theme" => {
+                crate::ui::theme::invalidate_theme_cache();
+                crate::ui::theme::refresh_system_theme(new_val);
+                self.reusable_overview_bg = None;
+                self.dock_dirty = true;
+                apply_res = crate::setup::apply_and_reload_config(&self.config);
+            }
+            "show_notifications" => {}
+            _ => {}
+        }
+        if let ActiveMode::Settings(st) = &mut self.active_mode {
+            match (save_res, apply_res) {
+                (Ok(()), Ok(())) => {
+                    st.set_status(crate::i18n::tr("Сохранено", "Saved"), false);
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    st.set_status(format!("{}: {e}", crate::i18n::tr("Ошибка", "Error")), true);
+                }
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    fn reset_general_to_default(&mut self) {
+        self.config.reset_general_defaults();
+        crate::i18n::set_language(&self.config.language);
+        self.apps.set_lang(crate::i18n::app_lang_code());
+        crate::ui::theme::invalidate_theme_cache();
+        crate::ui::theme::refresh_system_theme(self.config.follow_system_theme);
+        self.reusable_overview_bg = None;
+        let target = if self.config.dock_autohide { 0.0 } else { 1.0 };
+        self.dock_anim_start = None;
+        self.dock_progress = target;
+        self.dock_target = target;
+        self.dock_hide_at = None;
+        self.titlebar_dirty = true;
+        self.dock_dirty = true;
+        let save_res = self.config.save();
+        let apply_res = crate::setup::apply_and_reload_config(&self.config);
+        if let ActiveMode::Settings(st) = &mut self.active_mode {
+            match (save_res, apply_res) {
+                (Ok(()), Ok(())) => st.set_status(
+                    crate::i18n::tr("Сброшено по умолчанию", "Reset to defaults"),
+                    false,
+                ),
+                (Err(e), _) | (_, Err(e)) => {
+                    st.set_status(format!("{}: {e}", crate::i18n::tr("Ошибка", "Error")), true)
+                }
+            }
+        }
+        self.needs_redraw = true;
     }
 
     fn reset_shortcuts_to_default(&mut self) {
@@ -863,8 +1083,13 @@ impl AppState {
         if let ActiveMode::Settings(st) = &mut self.active_mode {
             st.cancel_recording();
             match (save_res, apply_res) {
-                (Ok(()), Ok(())) => st.set_status("Сброшено по умолчанию", false),
-                (Err(e), _) | (_, Err(e)) => st.set_status(format!("Ошибка: {e}"), true),
+                (Ok(()), Ok(())) => st.set_status(
+                    crate::i18n::tr("Сброшено по умолчанию", "Reset to defaults"),
+                    false,
+                ),
+                (Err(e), _) | (_, Err(e)) => {
+                    st.set_status(format!("{}: {e}", crate::i18n::tr("Ошибка", "Error")), true)
+                }
             }
         }
         self.needs_redraw = true;
@@ -1336,8 +1561,47 @@ impl AppState {
                         self.needs_redraw = true;
                     }
                 }
+                KeyAction::Tab | KeyAction::ShiftTab => {
+                    let next = match st.tab {
+                        SettingsTab::General => SettingsTab::Shortcuts,
+                        SettingsTab::Shortcuts => SettingsTab::General,
+                    };
+                    st.set_tab(next);
+                    self.needs_redraw = true;
+                }
+                KeyAction::Left | KeyAction::Right => {
+                    if st.tab == SettingsTab::General && st.selected_idx == 0 {
+                        let order = ["auto", "en", "ru"];
+                        let cur = match self.config.language.trim().to_ascii_lowercase().as_str() {
+                            "ru" | "rus" | "russian" => 2usize,
+                            "en" | "eng" | "english" => 1usize,
+                            _ => 0usize,
+                        };
+                        let next_idx = if action == KeyAction::Right {
+                            (cur + 1) % order.len()
+                        } else {
+                            (cur + order.len() - 1) % order.len()
+                        };
+                        self.config.language = order[next_idx].to_string();
+                        let _ = self.config.save();
+                        crate::i18n::set_language(&self.config.language);
+                        self.apps.set_lang(crate::i18n::app_lang_code());
+                        st.set_status(crate::i18n::tr("Язык обновлён", "Language updated"), false);
+                        self.dock_dirty = true;
+                    } else {
+                        let next = match st.tab {
+                            SettingsTab::General => SettingsTab::Shortcuts,
+                            SettingsTab::Shortcuts => SettingsTab::General,
+                        };
+                        st.set_tab(next);
+                    }
+                    self.needs_redraw = true;
+                }
                 KeyAction::Down => {
-                    let count = self.config.shortcuts.entries().len();
+                    let count = match st.tab {
+                        SettingsTab::General => 1 + self.config.toggle_items().len(),
+                        SettingsTab::Shortcuts => self.config.shortcuts.entries().len(),
+                    };
                     if count > 0 {
                         st.selected_idx = (st.selected_idx + 1).min(count - 1);
                         self.needs_redraw = true;
@@ -1347,13 +1611,43 @@ impl AppState {
                     st.selected_idx = st.selected_idx.saturating_sub(1);
                     self.needs_redraw = true;
                 }
-                KeyAction::Enter => {
-                    let entries = self.config.shortcuts.entries();
-                    if let Some((id, _, _)) = entries.get(st.selected_idx) {
-                        st.start_recording((*id).to_string());
-                        self.needs_redraw = true;
+                KeyAction::Enter => match st.tab {
+                    SettingsTab::General => {
+                        let sel = st.selected_idx;
+                        if sel == 0 {
+                            let order = ["auto", "en", "ru"];
+                            let cur =
+                                match self.config.language.trim().to_ascii_lowercase().as_str() {
+                                    "ru" | "rus" | "russian" => 2usize,
+                                    "en" | "eng" | "english" => 1usize,
+                                    _ => 0usize,
+                                };
+                            self.config.language = order[(cur + 1) % order.len()].to_string();
+                            let _ = self.config.save();
+                            crate::i18n::set_language(&self.config.language);
+                            self.apps.set_lang(crate::i18n::app_lang_code());
+                            st.set_status(
+                                crate::i18n::tr("Язык обновлён", "Language updated"),
+                                false,
+                            );
+                            self.dock_dirty = true;
+                            self.needs_redraw = true;
+                        } else {
+                            let items = self.config.toggle_items();
+                            if let Some((id, _, _)) = items.get(sel - 1) {
+                                let id_owned = (*id).to_string();
+                                self.apply_toggle_setting(&id_owned);
+                            }
+                        }
                     }
-                }
+                    SettingsTab::Shortcuts => {
+                        let entries = self.config.shortcuts.entries();
+                        if let Some((id, _, _)) = entries.get(st.selected_idx) {
+                            st.start_recording((*id).to_string());
+                            self.needs_redraw = true;
+                        }
+                    }
+                },
                 _ => {}
             },
             ActiveMode::Magnifier(_) => {
@@ -1476,7 +1770,11 @@ impl AppState {
                         ov.selected_index = 0;
                         ov.scroll_y = 0.0;
                     } else {
-                        ov.selected_index = ov.selected_index.saturating_add(1);
+                        let (win_hits, app_hits) = ov.search_results(&self.apps);
+                        let total = win_hits.len().min(5) + app_hits.len();
+                        if total > 0 {
+                            ov.selected_index = (ov.selected_index + 1).min(total - 1);
+                        }
                     }
                     self.needs_redraw = true;
                 }
@@ -1488,8 +1786,14 @@ impl AppState {
                 }
                 KeyAction::Right => {
                     ov.search_all_selected = false;
-                    if !ov.search_query.is_empty() || ov.mode == OverlayViewMode::AppGrid {
-                        ov.selected_index = ov.selected_index.saturating_add(1);
+                    if !ov.search_query.is_empty() {
+                        let (win_hits, app_hits) = ov.search_results(&self.apps);
+                        let total = win_hits.len().min(5) + app_hits.len();
+                        if total > 0 {
+                            ov.selected_index = (ov.selected_index + 1).min(total - 1);
+                        }
+                    } else if ov.mode == OverlayViewMode::AppGrid {
+                        ov.move_app_grid_selection(1, 0, &self.apps);
                     } else {
                         let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
                         if count > 0 && ov.selected_index + 1 < count {
@@ -1501,13 +1805,43 @@ impl AppState {
                     self.needs_redraw = true;
                 }
                 KeyAction::Down => {
-                    ov.selected_index = ov.selected_index.saturating_add(1);
+                    ov.search_all_selected = false;
+                    if !ov.search_query.is_empty() {
+                        let (win_hits, app_hits) = ov.search_results(&self.apps);
+                        let total = win_hits.len().min(5) + app_hits.len();
+                        if total > 0 {
+                            ov.selected_index = (ov.selected_index + 1).min(total - 1);
+                        }
+                    } else if ov.mode == OverlayViewMode::AppGrid {
+                        ov.move_app_grid_selection(0, 1, &self.apps);
+                    } else {
+                        let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
+                        let cols = match count {
+                            1 => 1,
+                            2 => 2,
+                            3..=6 => 3,
+                            7..=12 => 4,
+                            _ => 5,
+                        };
+                        if count > 0 {
+                            let cur = ov.selected_index.min(count - 1);
+                            ov.selected_index = if cur + cols < count {
+                                cur + cols
+                            } else if cur / cols < (count - 1) / cols {
+                                count - 1
+                            } else {
+                                cur
+                            };
+                        }
+                    }
                     self.needs_redraw = true;
                 }
                 KeyAction::Left => {
                     ov.search_all_selected = false;
-                    if !ov.search_query.is_empty() || ov.mode == OverlayViewMode::AppGrid {
+                    if !ov.search_query.is_empty() {
                         ov.selected_index = ov.selected_index.saturating_sub(1);
+                    } else if ov.mode == OverlayViewMode::AppGrid {
+                        ov.move_app_grid_selection(-1, 0, &self.apps);
                     } else if ov.selected_index > 0 {
                         ov.selected_index -= 1;
                     } else if ov.selected_ws_idx > 0 && ov.select_workspace(ov.selected_ws_idx - 1)
@@ -1517,12 +1851,35 @@ impl AppState {
                     self.needs_redraw = true;
                 }
                 KeyAction::Up => {
-                    ov.selected_index = ov.selected_index.saturating_sub(1);
+                    ov.search_all_selected = false;
+                    if !ov.search_query.is_empty() {
+                        ov.selected_index = ov.selected_index.saturating_sub(1);
+                    } else if ov.mode == OverlayViewMode::AppGrid {
+                        ov.move_app_grid_selection(0, -1, &self.apps);
+                    } else {
+                        let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
+                        let cols = match count {
+                            1 => 1,
+                            2 => 2,
+                            3..=6 => 3,
+                            7..=12 => 4,
+                            _ => 5,
+                        };
+                        if count > 0 {
+                            let cur = ov.selected_index.min(count - 1);
+                            if cur >= cols {
+                                ov.selected_index = cur - cols;
+                            }
+                        }
+                    }
                     self.needs_redraw = true;
                 }
                 KeyAction::PageDown => {
                     if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
-                        ov.scroll_by(240.0);
+                        let page_rows = (ov.app_grid_view_h / ov.app_grid_row_step.max(1.0))
+                            .floor()
+                            .max(1.0) as isize;
+                        ov.move_app_grid_selection(0, page_rows, &self.apps);
                     } else if ov.select_workspace(ov.selected_ws_idx.saturating_add(1)) {
                         self.ws_anim_start = Some(Instant::now());
                     }
@@ -1530,7 +1887,10 @@ impl AppState {
                 }
                 KeyAction::PageUp => {
                     if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
-                        ov.scroll_by(-240.0);
+                        let page_rows = (ov.app_grid_view_h / ov.app_grid_row_step.max(1.0))
+                            .floor()
+                            .max(1.0) as isize;
+                        ov.move_app_grid_selection(0, -page_rows, &self.apps);
                     } else if ov.selected_ws_idx > 0 && ov.select_workspace(ov.selected_ws_idx - 1)
                     {
                         self.ws_anim_start = Some(Instant::now());
@@ -1545,7 +1905,11 @@ impl AppState {
                 }
                 KeyAction::End => {
                     ov.search_all_selected = false;
-                    ov.scroll_y = ov.max_scroll_y;
+                    if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
+                        ov.select_app_grid_end(&self.apps);
+                    } else {
+                        ov.scroll_y = ov.max_scroll_y;
+                    }
                     self.needs_redraw = true;
                 }
                 KeyAction::Enter => {
@@ -1605,17 +1969,35 @@ impl AppState {
                 self.pending_activate = Some((target_win.info, fallback_ws));
             }
             OverlayViewMode::AppGrid => {
-                let list = if ov.viewing_hidden_folder {
-                    ov.hidden_app_entries(&self.apps)
+                let in_hidden = ov.viewing_hidden_folder;
+                let sel_idx = ov.selected_index;
+                if in_hidden {
+                    let list = ov.hidden_app_entries(&self.apps);
+                    if list.is_empty() {
+                        return;
+                    }
+                    let sel = sel_idx.min(list.len() - 1);
+                    let app = list[sel].1.clone();
+                    self.activate_or_launch_app(&app, false);
                 } else {
-                    ov.visible_apps(&self.apps)
-                };
-                if list.is_empty() {
-                    return;
+                    let list = ov.visible_apps(&self.apps);
+                    let has_hidden = !ov.hidden_app_entries(&self.apps).is_empty();
+                    if has_hidden && sel_idx >= list.len() {
+                        if let ActiveMode::Overview(ov_mut) = &mut self.active_mode {
+                            ov_mut.viewing_hidden_folder = true;
+                            ov_mut.selected_index = 0;
+                            ov_mut.scroll_y = 0.0;
+                        }
+                        self.needs_redraw = true;
+                        return;
+                    }
+                    if list.is_empty() {
+                        return;
+                    }
+                    let sel = sel_idx.min(list.len() - 1);
+                    let app = list[sel].1.clone();
+                    self.activate_or_launch_app(&app, false);
                 }
-                let sel = ov.selected_index.min(list.len() - 1);
-                let app = list[sel].1.clone();
-                self.activate_or_launch_app(&app, false);
             }
         }
     }
@@ -1717,6 +2099,34 @@ impl AppState {
                         Some(SettingsHit::Close) | Some(SettingsHit::Done) => {
                             self.close_overlay();
                         }
+                        Some(SettingsHit::Tab(tab)) => {
+                            st.set_tab(tab);
+                            self.needs_redraw = true;
+                        }
+                        Some(SettingsHit::Language(code)) => {
+                            st.selected_idx = 0;
+                            self.config.language = code;
+                            let _ = self.config.save();
+                            crate::i18n::set_language(&self.config.language);
+                            self.apps.set_lang(crate::i18n::app_lang_code());
+                            st.set_status(
+                                crate::i18n::tr("Язык обновлён", "Language updated"),
+                                false,
+                            );
+                            self.dock_dirty = true;
+                            self.needs_redraw = true;
+                        }
+                        Some(SettingsHit::Toggle(id)) => {
+                            if let Some(pos) = self
+                                .config
+                                .toggle_items()
+                                .iter()
+                                .position(|(eid, _, _)| *eid == id)
+                            {
+                                st.selected_idx = pos + 1;
+                            }
+                            self.apply_toggle_setting(&id);
+                        }
                         Some(SettingsHit::ShortcutRow(id)) => {
                             if let Some(pos) = self
                                 .config
@@ -1730,9 +2140,10 @@ impl AppState {
                             st.start_recording(id);
                             self.needs_redraw = true;
                         }
-                        Some(SettingsHit::ResetDefaults) => {
-                            self.reset_shortcuts_to_default();
-                        }
+                        Some(SettingsHit::ResetDefaults) => match st.tab {
+                            SettingsTab::General => self.reset_general_to_default(),
+                            SettingsTab::Shortcuts => self.reset_shortcuts_to_default(),
+                        },
                         None => {
                             let inside = st.panel_rect.map(|r| r.contains(px, py)).unwrap_or(false);
                             if !inside {
@@ -2177,12 +2588,7 @@ impl AppState {
                 state.render(&mut pixmap, ui_scale, &mut self.text, &mut self.icons);
             }
             ActiveMode::Settings(state) => {
-                state.render(
-                    &mut pixmap,
-                    ui_scale,
-                    &mut self.text,
-                    &self.config.shortcuts,
-                );
+                state.render(&mut pixmap, ui_scale, &mut self.text, &self.config);
             }
             ActiveMode::Screenshot(state) => {
                 state.render(&mut pixmap, ui_scale, &mut self.text);
@@ -2540,6 +2946,37 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     eq.roundtrip(&mut state)
         .map_err(|e| format!("wayland roundtrip 2 failed: {e}"))?;
 
+    // Prewarm overlay SHM buffer + scratch pixmap for the active output so first open has zero mmap stalls.
+    let prewarm_aspect =
+        if let (Some(shm), Some(out_idx)) = (state.shm.clone(), state.active_output_index()) {
+            let o = &state.outputs[out_idx];
+            let pw = o.width.max(320) as u32;
+            let ph = o.height.max(200) as u32;
+            let mut bufs = DoubleBuffer::new();
+            bufs.prewarm_slot0(&shm, &qh, pw, ph, BufferSlot::Overlay(0));
+            state.reusable_overlay_buffers = Some(bufs);
+            state.reusable_overlay_scratch = Pixmap::new(pw, ph);
+            pw as f32 / ph as f32
+        } else {
+            16.0 / 10.0
+        };
+
+    // Prewarm wallpaper derivatives and app icons on a background thread.
+    let wall_cfg = state.config.wallpaper_path.clone();
+    let icon_names: Vec<String> = state
+        .apps
+        .apps()
+        .iter()
+        .filter_map(|a| a.icon.clone().or_else(|| Some(a.name.clone())))
+        .collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.prewarm_rx = Some(rx);
+    std::thread::spawn(move || {
+        let wallpaper = WallpaperCache::prewarm_assets(wall_cfg, prewarm_aspect);
+        let icons = IconCache::prewarm_for_icons(icon_names, 64);
+        let _ = tx.send(PrewarmResult { wallpaper, icons });
+    });
+
     eprintln!(
         "strawhat daemon ready: compositor={} outputs={} apps={} sock={}",
         state.compositor_backend.name(),
@@ -2606,6 +3043,40 @@ fn event_loop(
 
         // Drain Hyprland socket2 events (if connected)
         state.poll_hypr_events();
+
+        // Collect background prewarm results non-blockingly when ready
+        if let Some(rx) = state.prewarm_rx.take() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    if let Some(wp) = res.wallpaper {
+                        state.wallpaper_cache.apply_prewarmed(wp);
+                    }
+                    state.icons.merge_prewarmed(res.icons);
+                    if state.reusable_overview_bg.is_none() {
+                        if let Some(out_idx) = state.active_output_index() {
+                            let o = &state.outputs[out_idx];
+                            let pw = o.width.max(320) as u32;
+                            let ph = o.height.max(200) as u32;
+                            let ar = pw as f32 / ph as f32;
+                            let (blur, _, _) = state.wallpaper_cache.get_overview_assets(ar);
+                            if let Some(bg_pm) = build_overview_bg_pixmap(pw, ph, blur.as_ref()) {
+                                state.reusable_overview_bg = Some((
+                                    pw,
+                                    ph,
+                                    crate::ui::theme::current(),
+                                    state.wallpaper_cache.generation(),
+                                    bg_pm,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    state.prewarm_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
 
         if state.pending_open_apps {
             state.pending_open_apps = false;
@@ -2730,6 +3201,9 @@ fn event_loop(
         }
         if !state.async_cap_map.is_empty() {
             bump(16);
+        }
+        if state.prewarm_rx.is_some() {
+            bump(100);
         }
 
         let ipc_fd = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) };

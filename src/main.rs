@@ -1,6 +1,7 @@
 mod apps;
 mod compositor;
 mod config;
+mod i18n;
 mod ipc;
 mod ocr;
 mod setup;
@@ -140,6 +141,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
         },
         "ocr-full" => send_and_print(&IpcCommand::OcrFull),
         "ocr-worker" => {
+            crate::i18n::set_language(&Config::load().language);
             let png_path = args
                 .get(1)
                 .ok_or("usage: strawhat ocr-worker <png-path> [langs]")?;
@@ -175,7 +177,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
         "setup" => {
             let mut apply = false;
             let mut comp = "auto".to_string();
-            let mut mode = "floating".to_string();
+            let mut mode: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -192,16 +194,17 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
                     }
                     "--mode" => {
                         i += 1;
-                        mode = args.get(i).cloned().ok_or("missing value after --mode")?;
+                        mode = Some(args.get(i).cloned().ok_or("missing value after --mode")?);
                     }
                     other if other.starts_with("--mode=") => {
-                        mode = other.trim_start_matches("--mode=").to_string();
+                        mode = Some(other.trim_start_matches("--mode=").to_string());
                     }
                     other => return Err(format!("unknown setup option: {other}")),
                 }
                 i += 1;
             }
-            setup::run_setup(&comp, &mode, apply)
+            let resolved_mode = mode.unwrap_or_else(|| Config::load().window_mode);
+            setup::run_setup(&comp, &resolved_mode, apply)
         }
         "version" | "-V" | "--version" => {
             println!("strawhat {}", env!("CARGO_PKG_VERSION"));

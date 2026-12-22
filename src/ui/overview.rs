@@ -96,6 +96,7 @@ struct OverviewStageKey {
     selected_ws_idx: usize,
     windows_rev: u64,
     dragged_idx: Option<usize>,
+    fast: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -145,6 +146,10 @@ pub struct OverviewState {
     pub drag_window: Option<DraggedWindow>,
     pub scroll_y: f32,
     pub max_scroll_y: f32,
+    pub app_grid_cols: usize,
+    pub app_grid_tile_h: f32,
+    pub app_grid_row_step: f32,
+    pub app_grid_view_h: f32,
     pub anim_progress: f32,
     pub caret_visible: bool,
     pub hit_regions: Vec<(RectF, HitTarget)>,
@@ -215,6 +220,10 @@ impl OverviewState {
             drag_window: None,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
+            app_grid_cols: 1,
+            app_grid_tile_h: 118.0,
+            app_grid_row_step: 136.0,
+            app_grid_view_h: 400.0,
             anim_progress: 0.0,
             caret_visible: true,
             hit_regions: Vec::new(),
@@ -236,6 +245,21 @@ impl OverviewState {
         self.cached_stage_key = None;
     }
 
+    pub fn install_reusable_caches(&mut self, bg: Option<Pixmap>, stage: Option<Pixmap>) {
+        if let Some(pm) = bg {
+            self.cached_bg = Some(pm);
+        }
+        if let Some(pm) = stage {
+            self.cached_stage = Some(pm);
+        }
+        self.cached_stage_key = None;
+    }
+
+    pub fn take_reusable_caches(&mut self) -> (Option<Pixmap>, Option<Pixmap>) {
+        self.cached_stage_key = None;
+        (self.cached_bg.take(), self.cached_stage.take())
+    }
+
     pub fn new_with_precomputed(
         mode: OverlayViewMode,
         blurred_backdrop: Option<Pixmap>,
@@ -247,7 +271,11 @@ impl OverviewState {
     ) -> Self {
         for win in &mut windows {
             if let Some(pm) = win.thumbnail.take() {
-                win.thumbnail = Some(downscale_to_max_dim(&pm, 640, 400));
+                win.thumbnail = Some(if pm.width() > 640 || pm.height() > 400 {
+                    downscale_to_max_dim(&pm, 640, 400)
+                } else {
+                    pm
+                });
             }
         }
         if workspaces.is_empty() {
@@ -283,6 +311,10 @@ impl OverviewState {
             drag_window: None,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
+            app_grid_cols: 1,
+            app_grid_tile_h: 118.0,
+            app_grid_row_step: 136.0,
+            app_grid_view_h: 400.0,
             anim_progress: 0.0,
             caret_visible: true,
             hit_regions: Vec::new(),
@@ -448,6 +480,49 @@ impl OverviewState {
         self.scroll_y = (self.scroll_y + dy).clamp(0.0, self.max_scroll_y);
     }
 
+    pub fn app_grid_total_tiles(&self, apps: &AppRegistry) -> usize {
+        if self.viewing_hidden_folder {
+            self.hidden_app_entries(apps).len()
+        } else {
+            self.visible_apps(apps).len() + usize::from(!self.hidden_app_entries(apps).is_empty())
+        }
+    }
+
+    pub fn ensure_app_grid_selected_visible(&mut self) {
+        let cols = self.app_grid_cols.max(1);
+        let row = self.selected_index / cols;
+        let row_top = row as f32 * self.app_grid_row_step;
+        let row_bottom = row_top + self.app_grid_tile_h;
+        if row_top < self.scroll_y {
+            self.scroll_y = row_top;
+        } else if row_bottom > self.scroll_y + self.app_grid_view_h {
+            self.scroll_y = (row_bottom - self.app_grid_view_h).max(0.0);
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+    }
+
+    pub fn move_app_grid_selection(&mut self, dx: isize, dy: isize, apps: &AppRegistry) -> bool {
+        let total = self.app_grid_total_tiles(apps);
+        if total == 0 {
+            return false;
+        }
+        let cols = self.app_grid_cols.max(1);
+        let prev = self.selected_index;
+        let cur = prev.min(total - 1);
+        let next = step_grid_index(cur, total, cols, dx, dy);
+        self.selected_index = next;
+        self.ensure_app_grid_selected_visible();
+        next != prev
+    }
+
+    pub fn select_app_grid_end(&mut self, apps: &AppRegistry) {
+        let total = self.app_grid_total_tiles(apps);
+        if total > 0 {
+            self.selected_index = total - 1;
+        }
+        self.ensure_app_grid_selected_visible();
+    }
+
     pub fn remove_window_by_id(&mut self, id: &str) {
         self.windows.retain(|w| w.info.id != id);
         self.recompute_workspace_counts();
@@ -538,6 +613,7 @@ impl OverviewState {
                         .filter(|d| d.active)
                         .map(|d| d.win_idx);
                     if carousel_settled {
+                        let want_fast = self.anim_progress < 0.999;
                         let key = OverviewStageKey {
                             pw: pixmap.width(),
                             ph: pixmap.height(),
@@ -545,6 +621,7 @@ impl OverviewState {
                             selected_ws_idx: self.selected_ws_idx,
                             windows_rev: self.windows_rev,
                             dragged_idx,
+                            fast: want_fast,
                         };
                         let need_stage = self.cached_stage_key.as_ref() != Some(&key)
                             || self.cached_stage.is_none();
@@ -569,7 +646,7 @@ impl OverviewState {
                                     s,
                                     1.0,
                                     dragged_idx,
-                                    false,
+                                    want_fast,
                                     text,
                                     icons,
                                     &mut hits,
@@ -677,31 +754,7 @@ impl OverviewState {
         if !need_bg {
             return;
         }
-        let w = pw as f32;
-        let h = ph as f32;
-        if let Some(mut bg_canvas) = Pixmap::new(pw, ph) {
-            bg_canvas.fill(theme::canvas_bg());
-            if let Some(bg) = &self.backdrop {
-                let bg_scale = (w / bg.width() as f32).max(h / bg.height() as f32);
-                let dw = bg.width() as f32 * bg_scale;
-                let dh = bg.height() as f32 * bg_scale;
-                let tx = (w - dw) * 0.5;
-                let ty = (h - dh) * 0.5;
-                let paint = PixmapPaint {
-                    opacity: 0.18,
-                    quality: FilterQuality::Bilinear,
-                    ..PixmapPaint::default()
-                };
-                bg_canvas.draw_pixmap(
-                    0,
-                    0,
-                    bg.as_ref(),
-                    &paint,
-                    Transform::from_scale(bg_scale, bg_scale).post_translate(tx, ty),
-                    None,
-                );
-                fill_rect(&mut bg_canvas, 0.0, 0.0, w, h, theme::backdrop_tint());
-            }
+        if let Some(bg_canvas) = build_overview_bg_pixmap(pw, ph, self.backdrop.as_ref()) {
             self.cached_bg = Some(bg_canvas);
         }
         self.cached_stage = None;
@@ -779,7 +832,7 @@ impl OverviewState {
         if self.search_query.is_empty() {
             text.draw(
                 pixmap,
-                "Поиск окон и приложений…",
+                crate::i18n::tr("Поиск окон и приложений…", "Search windows and apps…"),
                 text_x,
                 baseline,
                 font_sz,
@@ -1092,9 +1145,9 @@ impl OverviewState {
                     0
                 }
             } else if slot.is_center {
-                5
-            } else {
                 3
+            } else {
+                2
             };
             if ws_shadow_layers > 0 {
                 draw_shadow_rounded_rect(
@@ -1163,7 +1216,7 @@ impl OverviewState {
 
                     if !is_dragged && !fast {
                         draw_shadow_rounded_rect(
-                            pixmap, wrect.x, wrect.y, wrect.w, wrect.h, wrad, 3,
+                            pixmap, wrect.x, wrect.y, wrect.w, wrect.h, wrad, 2,
                         );
                     }
                     if let Some(thumb) = &win.thumbnail {
@@ -1595,7 +1648,7 @@ impl OverviewState {
             );
             text.draw_centered(
                 pixmap,
-                "← Назад",
+                crate::i18n::tr("← Назад", "← Back"),
                 back_rect.x + back_rect.w * 0.5,
                 back_rect.y + back_rect.h * 0.5 + 4.5 * s,
                 12.5 * s,
@@ -1604,7 +1657,11 @@ impl OverviewState {
             );
             self.hit_regions.push((back_rect, HitTarget::HiddenBack));
 
-            let title = format!("Скрытые приложения ({})", hidden_entries.len());
+            let title = format!(
+                "{} ({})",
+                crate::i18n::tr("Скрытые приложения", "Hidden apps"),
+                hidden_entries.len()
+            );
             text.draw_centered(
                 pixmap,
                 &title,
@@ -1622,7 +1679,7 @@ impl OverviewState {
         if total_tiles == 0 {
             text.draw_centered(
                 pixmap,
-                "Приложения не найдены",
+                crate::i18n::tr("Приложения не найдены", "No applications found"),
                 area.x + area.w * 0.5,
                 area.y + area.h * 0.45,
                 17.0 * s,
@@ -1644,6 +1701,10 @@ impl OverviewState {
         let total_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * gap_y;
         self.max_scroll_y = (total_h - area.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+        self.app_grid_cols = cols;
+        self.app_grid_tile_h = tile_h;
+        self.app_grid_row_step = tile_h + gap_y;
+        self.app_grid_view_h = area.h;
 
         let sel = self.selected_index.min(total_tiles - 1);
         let icon_sz = 56.0 * s;
@@ -1811,7 +1872,11 @@ impl OverviewState {
                         mini_req,
                     );
                 }
-                let flbl = format!("Скрытые ({})", hidden_entries.len());
+                let flbl = format!(
+                    "{} ({})",
+                    crate::i18n::tr("Скрытые", "Hidden"),
+                    hidden_entries.len()
+                );
                 text.draw_centered(
                     pixmap,
                     &flbl,
@@ -1848,23 +1913,23 @@ impl OverviewState {
                 .unwrap_or(false);
             let mut rows = vec![(
                 if is_pinned {
-                    "Открепить от панели"
+                    crate::i18n::tr("Открепить от панели", "Unpin from dock")
                 } else {
-                    "Закрепить в панели"
+                    crate::i18n::tr("Закрепить в панели", "Pin to dock")
                 },
                 HitTarget::AppMenuPin(menu.desktop_id.clone()),
             )];
             if is_running {
                 rows.push((
-                    "Новое окно",
+                    crate::i18n::tr("Новое окно", "New window"),
                     HitTarget::AppMenuNewWindow(menu.desktop_id.clone()),
                 ));
             }
             rows.push((
                 if menu.is_hidden {
-                    "Показать приложение"
+                    crate::i18n::tr("Показать приложение", "Show application")
                 } else {
-                    "Скрыть приложение"
+                    crate::i18n::tr("Скрыть приложение", "Hide application")
                 },
                 HitTarget::AppMenuToggleHide(menu.desktop_id.clone()),
             ));
@@ -1957,7 +2022,7 @@ impl OverviewState {
         if total_items == 0 {
             text.draw_centered(
                 pixmap,
-                "Ничего не найдено",
+                crate::i18n::tr("Ничего не найдено", "Nothing found"),
                 col_x + col_w * 0.5,
                 area.y + 80.0 * s,
                 16.0 * s,
@@ -1972,7 +2037,7 @@ impl OverviewState {
         if !win_hits.is_empty() {
             text.draw(
                 pixmap,
-                "Открытые окна",
+                crate::i18n::tr("Открытые окна", "Open windows"),
                 col_x + 10.0 * s,
                 cy + 14.0 * s,
                 12.0 * s,
@@ -2044,7 +2109,12 @@ impl OverviewState {
                     theme::text(),
                     true,
                 );
-                let sub = format!("{}  •  Стол {}", win.info.app_id, win.display_ws_id);
+                let sub = format!(
+                    "{}  •  {} {}",
+                    win.info.app_id,
+                    crate::i18n::tr("Стол", "Workspace"),
+                    win.display_ws_id
+                );
                 let sub_disp = text.ellipsize(&sub, col_w - 150.0 * s, 11.5 * s, false);
                 text.draw(
                     pixmap,
@@ -2066,7 +2136,7 @@ impl OverviewState {
         if !app_hits.is_empty() && cy + 40.0 * s <= area.y + area.h {
             text.draw(
                 pixmap,
-                "Приложения",
+                crate::i18n::tr("Приложения", "Applications"),
                 col_x + 10.0 * s,
                 cy + 14.0 * s,
                 12.0 * s,
@@ -2273,6 +2343,83 @@ pub fn layout_window_grid(
     out
 }
 
+pub fn build_overview_bg_pixmap(pw: u32, ph: u32, backdrop: Option<&Pixmap>) -> Option<Pixmap> {
+    let mut bg_canvas = Pixmap::new(pw, ph)?;
+    bg_canvas.fill(theme::canvas_bg());
+    if let Some(bg) = backdrop {
+        let tw = bg.width().max(1);
+        let th = bg.height().max(1);
+        if let Some(mut tiny) = Pixmap::new(tw, th) {
+            tiny.fill(theme::canvas_bg());
+            let paint = PixmapPaint {
+                opacity: 0.18,
+                quality: FilterQuality::Nearest,
+                ..PixmapPaint::default()
+            };
+            tiny.draw_pixmap(0, 0, bg.as_ref(), &paint, Transform::identity(), None);
+            fill_rect(
+                &mut tiny,
+                0.0,
+                0.0,
+                tw as f32,
+                th as f32,
+                theme::backdrop_tint(),
+            );
+            let w = pw as f32;
+            let h = ph as f32;
+            let bg_scale = (w / tw as f32).max(h / th as f32);
+            let dw = tw as f32 * bg_scale;
+            let dh = th as f32 * bg_scale;
+            let tx = (w - dw) * 0.5;
+            let ty = (h - dh) * 0.5;
+            let up_paint = PixmapPaint {
+                quality: FilterQuality::Bilinear,
+                ..PixmapPaint::default()
+            };
+            bg_canvas.draw_pixmap(
+                0,
+                0,
+                tiny.as_ref(),
+                &up_paint,
+                Transform::from_scale(bg_scale, bg_scale).post_translate(tx, ty),
+                None,
+            );
+        }
+    }
+    Some(bg_canvas)
+}
+
+pub fn step_grid_index(cur: usize, total: usize, cols: usize, dx: isize, dy: isize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let cols = cols.max(1);
+    let cur = cur.min(total - 1);
+    if dx > 0 {
+        (cur + dx as usize).min(total - 1)
+    } else if dx < 0 {
+        cur.saturating_sub((-dx) as usize)
+    } else if dy > 0 {
+        let step = (dy as usize).saturating_mul(cols);
+        if cur + step < total {
+            cur + step
+        } else if cur / cols < (total - 1) / cols {
+            total - 1
+        } else {
+            cur
+        }
+    } else if dy < 0 {
+        let step = ((-dy) as usize).saturating_mul(cols);
+        if cur >= step {
+            cur - step
+        } else {
+            cur % cols
+        }
+    } else {
+        cur
+    }
+}
+
 pub fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t;
     1.0 - inv * inv * inv
@@ -2461,7 +2608,15 @@ mod tests {
         let mut canvas = Pixmap::new(3440, 1440).unwrap();
         let mut text = TextRenderer::new();
         let mut icons = IconCache::new();
-        // Warm cached_bg + cached_stage
+        // Warm cached_bg first, then measure cold first-frame (anim_progress = 0.0) fast stage build
+        ov.ensure_bg_cache(3440, 1440);
+        ov.anim_progress = 0.0;
+        let t_first = std::time::Instant::now();
+        ov.render(&mut canvas, 1.0, &mut text, &mut icons, &apps);
+        let first_ms = t_first.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("3440x1440 overview first-frame fast render: {first_ms:.2} ms");
+        // Warm settled stage
+        ov.anim_progress = 1.0;
         ov.render(&mut canvas, 1.0, &mut text, &mut icons, &apps);
         let t0 = std::time::Instant::now();
         for i in 0..10 {
@@ -2511,5 +2666,49 @@ mod tests {
                 "carousel slide overview frame too slow: {carousel_ms:.2} ms"
             );
         }
+    }
+
+    #[test]
+    fn app_grid_arrow_navigation_moves_2d_and_scrolls() {
+        // 14 items, 5 cols -> rows: [0..4], [5..9], [10..13]
+        assert_eq!(step_grid_index(0, 14, 5, 1, 0), 1);
+        assert_eq!(step_grid_index(0, 14, 5, -1, 0), 0);
+        assert_eq!(step_grid_index(13, 14, 5, 1, 0), 13);
+        assert_eq!(step_grid_index(1, 14, 5, 0, 1), 6);
+        assert_eq!(step_grid_index(9, 14, 5, 0, 1), 13); // partial last row clamps to total - 1
+        assert_eq!(step_grid_index(13, 14, 5, 0, 1), 13);
+        assert_eq!(step_grid_index(11, 14, 5, 0, -1), 6);
+        assert_eq!(step_grid_index(2, 14, 5, 0, -1), 2);
+        assert_eq!(step_grid_index(6, 14, 5, 0, -2), 1); // multi-row PageUp lands on row 0 same col
+
+        let mut ov = OverviewState::new(
+            OverlayViewMode::AppGrid,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            1.6,
+        );
+        ov.app_grid_cols = 4;
+        ov.app_grid_tile_h = 100.0;
+        ov.app_grid_row_step = 120.0;
+        ov.app_grid_view_h = 250.0;
+        ov.max_scroll_y = 330.0;
+        ov.scroll_y = 0.0;
+
+        // Row 2 -> bottom = 2*120 + 100 = 340 > 250 => scroll_y = 90
+        ov.selected_index = 8;
+        ov.ensure_app_grid_selected_visible();
+        assert!((ov.scroll_y - 90.0).abs() < 0.01);
+
+        // Move back up to row 0 -> scroll_y = 0
+        ov.selected_index = 0;
+        ov.ensure_app_grid_selected_visible();
+        assert!((ov.scroll_y - 0.0).abs() < 0.01);
+
+        // Row 4 (index 19 of 20) -> bottom = 4*120 + 100 = 580 => scroll_y = 330 = max_scroll_y
+        ov.selected_index = 19;
+        ov.ensure_app_grid_selected_visible();
+        assert!((ov.scroll_y - 330.0).abs() < 0.01);
     }
 }

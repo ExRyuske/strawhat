@@ -215,6 +215,25 @@ impl LayerSurfaceBuf {
         true
     }
 
+    pub(super) fn attach_reusable(&mut self, buffers: DoubleBuffer, scratch: Option<Pixmap>) {
+        self.buffers = buffers;
+        self.scratch = scratch;
+    }
+
+    pub(super) fn into_reusable(mut self) -> (DoubleBuffer, Option<Pixmap>) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        if let Some(fs) = self.frac_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.layer.destroy();
+        self.surface.destroy();
+        (self.buffers, self.scratch)
+    }
+
     pub(super) fn destroy(mut self) {
         self.buffers.clear();
         if let Some(fs) = self.frac_scale.take() {

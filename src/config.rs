@@ -44,35 +44,56 @@ impl Default for ShortcutsConfig {
 
 impl ShortcutsConfig {
     pub fn entries(&self) -> Vec<(&'static str, &'static str, &str)> {
+        use crate::i18n::tr;
         vec![
             (
                 "switcher_next",
-                "Переключение окон (вперёд)",
+                tr("Переключение окон (вперёд)", "Switch windows (next)"),
                 &self.switcher_next,
             ),
             (
                 "switcher_prev",
-                "Переключение окон (назад)",
+                tr("Переключение окон (назад)", "Switch windows (previous)"),
                 &self.switcher_prev,
             ),
-            ("overview", "Обзор рабочих столов", &self.overview),
-            ("close_window", "Закрыть окно", &self.close_window),
+            (
+                "overview",
+                tr("Обзор рабочих столов", "Workspace overview"),
+                &self.overview,
+            ),
+            (
+                "close_window",
+                tr("Закрыть окно", "Close window"),
+                &self.close_window,
+            ),
             (
                 "screenshot_region",
-                "Скриншот области",
+                tr("Скриншот области", "Region screenshot"),
                 &self.screenshot_region,
             ),
             (
                 "screenshot_ocr",
-                "Распознавание текста (OCR)",
+                tr("Распознавание текста (OCR)", "Text recognition (OCR)"),
                 &self.screenshot_ocr,
             ),
-            ("snap_left", "Окно к левому краю", &self.snap_left),
-            ("snap_right", "Окно к правому краю", &self.snap_right),
-            ("maximize", "Развернуть окно", &self.maximize),
+            (
+                "snap_left",
+                tr("Окно к левому краю", "Snap window left"),
+                &self.snap_left,
+            ),
+            (
+                "snap_right",
+                tr("Окно к правому краю", "Snap window right"),
+                &self.snap_right,
+            ),
+            (
+                "maximize",
+                tr("Развернуть окно", "Maximize window"),
+                &self.maximize,
+            ),
             (
                 "minimize_or_restore",
-                "Свернуть / восстановить",
+                tr("Свернуть / восстановить", "Minimize / restore"),
                 &self.minimize_or_restore,
             ),
         ]
@@ -217,6 +238,9 @@ pub struct Config {
     pub hidden_apps: Vec<String>,
     pub ui_scale: Option<f32>,
     pub follow_system_theme: bool,
+    pub opaque_windows: bool,
+    pub focus_on_activate: bool,
+    pub language: String,
     pub shortcuts: ShortcutsConfig,
 }
 
@@ -241,6 +265,9 @@ impl Default for Config {
             hidden_apps: Vec::new(),
             ui_scale: None,
             follow_system_theme: true,
+            opaque_windows: true,
+            focus_on_activate: true,
+            language: "auto".to_string(),
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -377,6 +404,120 @@ impl Config {
         hidden
     }
 
+    pub fn toggle_items(&self) -> Vec<(&'static str, &'static str, bool)> {
+        use crate::i18n::tr;
+        vec![
+            (
+                "floating_mode",
+                tr(
+                    "Плавающие окна (режим Windows)",
+                    "Floating windows (Windows mode)",
+                ),
+                self.window_mode.eq_ignore_ascii_case("floating"),
+            ),
+            (
+                "window_titlebar",
+                tr(
+                    "Заголовки окон (кнопки управления)",
+                    "Window titlebars (window buttons)",
+                ),
+                self.window_titlebar,
+            ),
+            (
+                "opaque_windows",
+                tr("Отключить прозрачность окон", "Disable window transparency"),
+                self.opaque_windows,
+            ),
+            (
+                "focus_on_activate",
+                tr(
+                    "Поднимать окна при открытии файлов",
+                    "Focus & raise apps on activation",
+                ),
+                self.focus_on_activate,
+            ),
+            (
+                "dock_enabled",
+                tr("Нижняя панель (док)", "Bottom dock"),
+                self.dock_enabled,
+            ),
+            (
+                "dock_autohide",
+                tr("Автоскрытие нижней панели", "Dock auto-hide"),
+                self.dock_autohide,
+            ),
+            (
+                "follow_system_theme",
+                tr("Системная тема и акцент", "Follow system theme & accent"),
+                self.follow_system_theme,
+            ),
+            (
+                "show_notifications",
+                tr(
+                    "Уведомления скриншотов и OCR",
+                    "Screenshot & OCR notifications",
+                ),
+                self.show_notifications,
+            ),
+        ]
+    }
+
+    pub fn toggle_by_id(&mut self, id: &str) -> Option<bool> {
+        match id {
+            "floating_mode" => {
+                let next_floating = !self.window_mode.eq_ignore_ascii_case("floating");
+                self.window_mode = if next_floating {
+                    "floating".to_string()
+                } else {
+                    "tiling".to_string()
+                };
+                Some(next_floating)
+            }
+            "window_titlebar" => {
+                self.window_titlebar = !self.window_titlebar;
+                Some(self.window_titlebar)
+            }
+            "opaque_windows" => {
+                self.opaque_windows = !self.opaque_windows;
+                Some(self.opaque_windows)
+            }
+            "focus_on_activate" => {
+                self.focus_on_activate = !self.focus_on_activate;
+                Some(self.focus_on_activate)
+            }
+            "dock_enabled" => {
+                self.dock_enabled = !self.dock_enabled;
+                Some(self.dock_enabled)
+            }
+            "dock_autohide" => {
+                self.dock_autohide = !self.dock_autohide;
+                Some(self.dock_autohide)
+            }
+            "follow_system_theme" => {
+                self.follow_system_theme = !self.follow_system_theme;
+                Some(self.follow_system_theme)
+            }
+            "show_notifications" => {
+                self.show_notifications = !self.show_notifications;
+                Some(self.show_notifications)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn reset_general_defaults(&mut self) {
+        let def = Self::default();
+        self.language = def.language;
+        self.window_mode = def.window_mode;
+        self.window_titlebar = def.window_titlebar;
+        self.opaque_windows = def.opaque_windows;
+        self.focus_on_activate = def.focus_on_activate;
+        self.dock_enabled = def.dock_enabled;
+        self.dock_autohide = def.dock_autohide;
+        self.follow_system_theme = def.follow_system_theme;
+        self.show_notifications = def.show_notifications;
+    }
+
     pub fn resolved_screenshot_dir(&self) -> PathBuf {
         if let Some(dir) = &self.screenshot_dir {
             return expand_tilde(dir);
@@ -493,5 +634,31 @@ mod tests {
         assert_eq!(ShortcutsConfig::format_niri(&sc.switcher_next), "Alt+Tab");
         assert!(sc.set_by_id("switcher_next", "SUPER + Tab".to_string()));
         assert_eq!(sc.switcher_hold_mod(), SwitcherHoldMod::Super);
+    }
+
+    #[test]
+    fn general_toggles_and_reset_work() {
+        let mut cfg = Config::default();
+        let items = cfg.toggle_items();
+        assert_eq!(items.len(), 8);
+        assert!(cfg.opaque_windows);
+        assert!(cfg.focus_on_activate);
+
+        assert_eq!(cfg.toggle_by_id("floating_mode"), Some(false));
+        assert_eq!(cfg.window_mode, "tiling");
+        assert_eq!(cfg.toggle_by_id("opaque_windows"), Some(false));
+        assert!(!cfg.opaque_windows);
+        assert_eq!(cfg.toggle_by_id("focus_on_activate"), Some(false));
+        assert!(!cfg.focus_on_activate);
+        assert_eq!(cfg.toggle_by_id("unknown"), None);
+
+        cfg.language = "en".to_string();
+        cfg.pinned_apps = vec!["keep-me".to_string()];
+        cfg.reset_general_defaults();
+        assert_eq!(cfg.language, "auto");
+        assert_eq!(cfg.window_mode, "floating");
+        assert!(cfg.opaque_windows);
+        assert!(cfg.focus_on_activate);
+        assert_eq!(cfg.pinned_apps, vec!["keep-me".to_string()]);
     }
 }

@@ -77,9 +77,10 @@ pub fn resolved_bin_path() -> String {
     "strawhat".to_string()
 }
 
-pub fn render_hyprland_lua(bin: &str, floating_mode: bool, shortcuts: &ShortcutsConfig) -> String {
+pub fn render_hyprland_lua(bin: &str, floating_mode: bool, config: &Config) -> String {
+    let shortcuts = &config.shortcuts;
     let bin_esc = bin.replace('\\', "\\\\").replace('"', "\\\"");
-    let pal = crate::ui::theme::detect_palette(true);
+    let pal = crate::ui::theme::detect_palette(config.follow_system_theme);
     let hb_bar = crate::ui::theme::rgb_hex(pal.surface);
     let hb_text = crate::ui::theme::rgb_hex(pal.text);
     let hb_btn = crate::ui::theme::rgb_hex(pal.surface_hover);
@@ -102,6 +103,76 @@ pub fn render_hyprland_lua(bin: &str, floating_mode: bool, shortcuts: &Shortcuts
     let sc_right = ShortcutsConfig::format_hypr_lua(&shortcuts.snap_right);
     let sc_max = ShortcutsConfig::format_hypr_lua(&shortcuts.maximize);
     let sc_min = ShortcutsConfig::format_hypr_lua(&shortcuts.minimize_or_restore);
+
+    let hyprbars_block = if config.window_titlebar {
+        format!(
+            r#"-- 6. Native compositor titlebars (hyprbars) embedded inside non-CSD windows
+local hyprbars_so = os.getenv("HOME") .. "/.local/lib/strawhat/hyprbars.so"
+local f_hb = io.open(hyprbars_so, "r")
+if f_hb then
+    f_hb:close()
+    pcall(hl.plugin.load, hyprbars_so)
+end
+if hl.plugin and hl.plugin.hyprbars then
+    hl.config({{
+        plugin = {{
+            hyprbars = {{
+                enabled = true,
+                bar_height = 28,
+                bar_color = "rgb({hb_bar})",
+                col = {{ text = "rgb({hb_text})" }},
+                bar_text_size = 11,
+                bar_text_font = "DejaVu Sans",
+                bar_text_align = "left",
+                bar_part_of_window = true,
+                bar_precedence_over_border = true,
+                bar_buttons_alignment = "right",
+                bar_padding = 10,
+                bar_button_padding = 6,
+                on_double_click = strawhat_bin .. " window maximize-id %WIN%",
+            }},
+        }},
+    }})
+    hl.plugin.hyprbars.add_button({{
+        bg_color = "rgb({hb_danger})",
+        fg_color = "rgb({hb_danger_fg})",
+        size = 18,
+        icon = "×",
+        action = strawhat_bin .. " window close-id %WIN%",
+    }})
+    hl.plugin.hyprbars.add_button({{
+        bg_color = "rgb({hb_btn})",
+        fg_color = "rgb({hb_text})",
+        size = 18,
+        icon = "□",
+        action = strawhat_bin .. " window maximize-id %WIN%",
+    }})
+    hl.plugin.hyprbars.add_button({{
+        bg_color = "rgb({hb_btn})",
+        fg_color = "rgb({hb_text})",
+        size = 18,
+        icon = "−",
+        action = strawhat_bin .. " window minimize-id %WIN%",
+    }})
+    hl.window_rule({{
+        name = "strawhat-hyprbars-skip-csd",
+        match = {{ class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen.*|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|cursor.*|windsurf.*|zed.*|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|gedit|gnome-.*|bottles|flatseal|loupe|evince|papers)$" }},
+        ["hyprbars:no_bar"] = true,
+    }})
+end"#
+        )
+    } else {
+        r#"if hl.plugin and hl.plugin.hyprbars then
+    hl.config({
+        plugin = {
+            hyprbars = {
+                enabled = false,
+            },
+        },
+    })
+end"#
+            .to_string()
+    };
 
     let window_mgmt = if floating_mode {
         format!(
@@ -162,64 +233,41 @@ hl.on("window.minimize", function(win)
     end
 end)
 
--- 6. Native compositor titlebars (hyprbars) embedded inside non-CSD windows
-local hyprbars_so = os.getenv("HOME") .. "/.local/lib/strawhat/hyprbars.so"
-local f_hb = io.open(hyprbars_so, "r")
-if f_hb then
-    f_hb:close()
-    pcall(hl.plugin.load, hyprbars_so)
-end
-if hl.plugin and hl.plugin.hyprbars then
-    hl.config({{
-        plugin = {{
-            hyprbars = {{
-                enabled = true,
-                bar_height = 28,
-                bar_color = "rgb({hb_bar})",
-                col = {{ text = "rgb({hb_text})" }},
-                bar_text_size = 11,
-                bar_text_font = "DejaVu Sans",
-                bar_text_align = "left",
-                bar_part_of_window = true,
-                bar_precedence_over_border = true,
-                bar_buttons_alignment = "right",
-                bar_padding = 10,
-                bar_button_padding = 6,
-                on_double_click = strawhat_bin .. " window maximize-id %WIN%",
-            }},
-        }},
-    }})
-    hl.plugin.hyprbars.add_button({{
-        bg_color = "rgb({hb_danger})",
-        fg_color = "rgb({hb_danger_fg})",
-        size = 18,
-        icon = "×",
-        action = strawhat_bin .. " window close-id %WIN%",
-    }})
-    hl.plugin.hyprbars.add_button({{
-        bg_color = "rgb({hb_btn})",
-        fg_color = "rgb({hb_text})",
-        size = 18,
-        icon = "□",
-        action = strawhat_bin .. " window maximize-id %WIN%",
-    }})
-    hl.plugin.hyprbars.add_button({{
-        bg_color = "rgb({hb_btn})",
-        fg_color = "rgb({hb_text})",
-        size = 18,
-        icon = "−",
-        action = strawhat_bin .. " window minimize-id %WIN%",
-    }})
-    hl.window_rule({{
-        name = "strawhat-hyprbars-skip-csd",
-        match = {{ class = "^(org\\.cachyos\\..*|org\\.gnome\\..*|firefox.*|zen.*|librewolf.*|floorp.*|waterfox.*|chromium.*|brave.*|chrome.*|google-chrome.*|vivaldi.*|opera.*|microsoft-edge.*|code|Code|cursor.*|windsurf.*|zed.*|vesktop|discord|armcord.*|webcord.*|org\\.telegram\\..*|obsidian|spotify.*|slack.*|element.*|signal.*|steam.*|lutris.*|heroic.*|nautilus|gedit|gnome-.*|bottles|flatseal|loupe|evince|papers)$" }},
-        ["hyprbars:no_bar"] = true,
-    }})
-end
+{hyprbars_block}
 "#
         )
     } else {
-        "hl.bind(\"SUPER + mouse:272\", hl.dsp.exec_cmd(strawhat_bin .. \" switcher click\"), { release = true, non_consuming = true })\n".to_string()
+        r#"hl.bind("SUPER + mouse:272", hl.dsp.exec_cmd(strawhat_bin .. " switcher click"), { release = true, non_consuming = true })
+if hl.plugin and hl.plugin.hyprbars then
+    hl.config({
+        plugin = {
+            hyprbars = {
+                enabled = false,
+            },
+        },
+    })
+end
+"#
+        .to_string()
+    };
+
+    let decoration_block = if config.opaque_windows {
+        r#"    decoration = {
+        active_opacity = 1.0,
+        inactive_opacity = 1.0,
+        fullscreen_opacity = 1.0,
+    },
+"#
+    } else {
+        ""
+    };
+    let misc_focus_block = if config.focus_on_activate {
+        r#"    misc = {
+        focus_on_activate = true,
+    },
+"#
+    } else {
+        ""
     };
     format!(
         r#"-- Generated by `strawhat setup`
@@ -263,7 +311,7 @@ hl.curve("strawhatZoom", {{ type = "bezier", points = {{ {{0.23, 1}}, {{0.32, 1}
 hl.config({{
     binds = {{ scroll_event_delay = 0 }},
     cursor = {{ zoom_rigid = false, zoom_detached_camera = false }},
-}})
+{decoration_block}{misc_focus_block}}})
 hl.animation({{ leaf = "zoomFactor", enabled = true, speed = 2, bezier = "strawhatZoom" }})
 hl.bind("SUPER + mouse_up",   hl.dsp.exec_cmd(strawhat_bin .. " zoom in"))
 hl.bind("SUPER + mouse_down", hl.dsp.exec_cmd(strawhat_bin .. " zoom out"))
@@ -288,7 +336,8 @@ end)
     )
 }
 
-pub fn render_hyprland_conf(bin: &str, floating_mode: bool, shortcuts: &ShortcutsConfig) -> String {
+pub fn render_hyprland_conf(bin: &str, floating_mode: bool, config: &Config) -> String {
+    let shortcuts = &config.shortcuts;
     let (ov_m, ov_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.overview);
     let ov_bind = if ov_k == "Super_L" || ov_k == "Super_R" {
         "bindr"
@@ -345,6 +394,24 @@ bindrn = SUPER, mouse:272, exec, $strawhat window snap-at-cursor
     } else {
         "bindrn = SUPER, mouse:272, exec, $strawhat switcher click\n".to_string()
     };
+    let decoration_conf = if config.opaque_windows {
+        r#"decoration {
+    active_opacity = 1.0
+    inactive_opacity = 1.0
+    fullscreen_opacity = 1.0
+}
+"#
+    } else {
+        ""
+    };
+    let misc_focus_conf = if config.focus_on_activate {
+        r#"misc {
+    focus_on_activate = true
+}
+"#
+    } else {
+        ""
+    };
     format!(
         r#"# Generated by `strawhat setup`
 
@@ -382,7 +449,7 @@ cursor {{
     zoom_rigid = false
     zoom_detached_camera = false
 }}
-animation = zoomFactor, 1, 2, default
+{decoration_conf}{misc_focus_conf}animation = zoomFactor, 1, 2, default
 bind = SUPER, mouse_up, exec, $strawhat zoom in
 bind = SUPER, mouse_down, exec, $strawhat zoom out
 bind = SUPER, mouse:274, exec, $strawhat zoom reset
@@ -556,7 +623,7 @@ pub fn run_setup_with_config(
 
     match target {
         TargetCompositor::HyprlandLua => {
-            let content = render_hyprland_lua(&bin, floating_mode, shortcuts);
+            let content = render_hyprland_lua(&bin, floating_mode, config);
             if !apply {
                 print!("{content}");
                 return Ok(());
@@ -581,7 +648,7 @@ pub fn run_setup_with_config(
             println!("Run `hyprctl reload` to activate keybinds.");
         }
         TargetCompositor::HyprlandConf => {
-            let content = render_hyprland_conf(&bin, floating_mode, shortcuts);
+            let content = render_hyprland_conf(&bin, floating_mode, config);
             if !apply {
                 print!("{content}");
                 return Ok(());
@@ -781,8 +848,9 @@ mod tests {
 
     #[test]
     fn generates_expected_configs() {
-        let sc = ShortcutsConfig::default();
-        let lua = render_hyprland_lua("/home/u/.local/bin/strawhat", true, &sc);
+        let cfg = Config::default();
+        let sc = &cfg.shortcuts;
+        let lua = render_hyprland_lua("/home/u/.local/bin/strawhat", true, &cfg);
         assert!(lua.contains("hl.unbind(\"SUPER + mouse_down\")"));
         assert!(lua.contains("hl.unbind(\"SUPER + SHIFT + S\")"));
         assert!(lua.contains("release = true"));
@@ -799,6 +867,9 @@ mod tests {
         assert!(lua.contains("window minimize-id %WIN%"));
         assert!(lua.contains("allow_new_top_layers_over_existing_fullscreen = true"));
         assert!(lua.contains("zoom_detached_camera = false"));
+        assert!(lua.contains("active_opacity = 1.0"));
+        assert!(lua.contains("inactive_opacity = 1.0"));
+        assert!(lua.contains("focus_on_activate = true"));
         assert!(lua.contains("SUPER + mouse_up\",   hl.dsp.exec_cmd(strawhat_bin .. \" zoom in\")"));
         assert!(lua.contains("brave.*"));
         assert!(!lua.contains("|gtk.*|"));
@@ -810,26 +881,43 @@ mod tests {
         assert!(lua.contains("window close"));
         assert!(!lua.contains("SUPER + Comma"));
 
-        let lua_tile = render_hyprland_lua("strawhat", false, &sc);
+        let cfg_off = Config {
+            opaque_windows: false,
+            focus_on_activate: false,
+            window_titlebar: false,
+            ..Default::default()
+        };
+        let lua_off = render_hyprland_lua("strawhat", true, &cfg_off);
+        assert!(!lua_off.contains("active_opacity = 1.0"));
+        assert!(!lua_off.contains("focus_on_activate = true"));
+        assert!(lua_off.contains("enabled = false"));
+
+        let lua_tile = render_hyprland_lua("strawhat", false, &cfg);
         assert!(!lua_tile.contains("strawhat-float-default"));
-        assert!(!lua_tile.contains("hyprbars"));
+        assert!(lua_tile.contains("enabled = false"));
         assert!(lua_tile.contains("ALT + Tab"));
 
-        let conf = render_hyprland_conf("strawhat", true, &sc);
+        let conf = render_hyprland_conf("strawhat", true, &cfg);
         assert!(conf.contains("bindr = SUPER, Super_L"));
         assert!(conf.contains("bindm = SUPER, mouse:272, movewindow"));
         assert!(conf.contains("windowrulev2 = float, class:.*"));
+        assert!(conf.contains("active_opacity = 1.0"));
+        assert!(conf.contains("focus_on_activate = true"));
         assert!(conf.contains("switcher next --hold"));
         assert!(conf.contains("ALT, Tab"));
         assert!(conf.contains("ALT SHIFT, Tab"));
 
-        let sway = render_sway_conf("strawhat", true, &sc);
+        let conf_off = render_hyprland_conf("strawhat", true, &cfg_off);
+        assert!(!conf_off.contains("active_opacity = 1.0"));
+        assert!(!conf_off.contains("focus_on_activate = true"));
+
+        let sway = render_sway_conf("strawhat", true, sc);
         assert!(sway.contains("floating_modifier Mod4 normal"));
         assert!(sway.contains("floating enable"));
         assert!(sway.contains("default_border normal 2"));
         assert!(sway.contains("Mod1+Tab"));
 
-        let niri = render_niri_kdl("strawhat", &sc);
+        let niri = render_niri_kdl("strawhat", sc);
         assert!(niri.contains("spawn-at-startup"));
         assert!(niri.contains("Alt+Tab"));
     }

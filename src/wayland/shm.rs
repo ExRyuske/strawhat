@@ -129,6 +129,34 @@ impl DoubleBuffer {
         self.in_use = [false, false];
     }
 
+    pub fn prewarm_slot0<D>(
+        &mut self,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<D>,
+        width: u32,
+        height: u32,
+        slot: BufferSlot,
+    ) where
+        D: Dispatch<wl_shm_pool::WlShmPool, ()>
+            + Dispatch<wl_buffer::WlBuffer, BufferSlot>
+            + 'static,
+    {
+        let needs_alloc = match &self.slots[0] {
+            Some(buf) => buf.width != width || buf.height != height,
+            None => true,
+        };
+        if needs_alloc {
+            if let Ok(mut buf) =
+                ShmBuffer::create(shm, qh, width, height, wl_shm::Format::Argb8888, slot)
+            {
+                // Fault backing pages upfront so the first overlay open doesn't stall on mmap faults.
+                buf.mmap.fill(0);
+                self.slots[0] = Some(buf);
+                self.in_use[0] = false;
+            }
+        }
+    }
+
     pub fn acquire_with<D, F>(
         &mut self,
         shm: &wl_shm::WlShm,

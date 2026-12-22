@@ -203,7 +203,7 @@ fn theme_files_fingerprint() -> u128 {
 fn cached_hyprland_border_accent() -> Option<(u8, u8, u8)> {
     let mut cell = hypr_check_cell().lock().unwrap_or_else(|e| e.into_inner());
     if let Some((when, val)) = *cell {
-        if when.elapsed() < Duration::from_secs(1) {
+        if when.elapsed() < Duration::from_secs(10) {
             return val;
         }
     }

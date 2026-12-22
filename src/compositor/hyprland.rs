@@ -1,6 +1,6 @@
 use super::{CompositorBackend, MonitorInfo, WindowInfo, WorkspaceInfo};
 use serde::Deserialize;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -8,15 +8,18 @@ use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct HyprlandBackend {
     socket_path: PathBuf,
     lua_mode: Cell<Option<bool>>,
+    monitors_cache: RefCell<Option<(Instant, Vec<HyprMonitor>)>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct HyprMonitor {
+    #[serde(default)]
+    id: i64,
     name: String,
     #[serde(default)]
     x: i32,
@@ -40,7 +43,7 @@ fn default_scale() -> f64 {
     1.0
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct HyprWsRef {
     #[serde(default)]
     id: Option<i64>,
@@ -93,13 +96,6 @@ struct HyprClient {
 }
 
 #[derive(Debug, Deserialize)]
-struct HyprMonitorId {
-    #[serde(default)]
-    id: i64,
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct HyprOption {
     #[serde(default)]
     float: f64,
@@ -124,6 +120,7 @@ impl HyprlandBackend {
                     return Some(Self {
                         socket_path: candidate,
                         lua_mode: Cell::new(None),
+                        monitors_cache: RefCell::new(None),
                     });
                 }
             }
@@ -145,6 +142,7 @@ impl HyprlandBackend {
         best.map(|(_, socket_path)| Self {
             socket_path,
             lua_mode: Cell::new(None),
+            monitors_cache: RefCell::new(None),
         })
     }
 
@@ -191,14 +189,27 @@ impl HyprlandBackend {
         }
     }
 
-    fn monitor_names_by_id(&self) -> HashMap<i64, String> {
+    fn cached_monitors_raw(&self) -> Vec<HyprMonitor> {
+        if let Some((when, ref cached)) = *self.monitors_cache.borrow() {
+            if when.elapsed() < Duration::from_millis(150) {
+                return cached.clone();
+            }
+        }
         let Ok(raw) = self.hypr_cmd("j/monitors") else {
-            return HashMap::new();
+            return Vec::new();
         };
-        let Ok(list) = serde_json::from_str::<Vec<HyprMonitorId>>(&raw) else {
-            return HashMap::new();
+        let Ok(list) = serde_json::from_str::<Vec<HyprMonitor>>(&raw) else {
+            return Vec::new();
         };
-        list.into_iter().map(|m| (m.id, m.name)).collect()
+        *self.monitors_cache.borrow_mut() = Some((Instant::now(), list.clone()));
+        list
+    }
+
+    fn monitor_names_by_id(&self) -> HashMap<i64, String> {
+        self.cached_monitors_raw()
+            .into_iter()
+            .map(|m| (m.id, m.name))
+            .collect()
     }
 }
 
@@ -274,13 +285,8 @@ impl CompositorBackend for HyprlandBackend {
     }
 
     fn monitors(&self) -> Vec<MonitorInfo> {
-        let Ok(raw) = self.hypr_cmd("j/monitors") else {
-            return Vec::new();
-        };
-        let Ok(list) = serde_json::from_str::<Vec<HyprMonitor>>(&raw) else {
-            return Vec::new();
-        };
-        list.into_iter()
+        self.cached_monitors_raw()
+            .into_iter()
             .map(|m| MonitorInfo {
                 name: m.name,
                 x: m.x,
@@ -296,15 +302,10 @@ impl CompositorBackend for HyprlandBackend {
 
     fn workspaces(&self) -> Vec<WorkspaceInfo> {
         let active_ids: Vec<i64> = self
-            .hypr_cmd("j/monitors")
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<HyprMonitor>>(&raw).ok())
-            .map(|ms| {
-                ms.into_iter()
-                    .filter_map(|m| m.active_workspace.and_then(|w| w.id))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .cached_monitors_raw()
+            .into_iter()
+            .filter_map(|m| m.active_workspace.and_then(|w| w.id))
+            .collect();
 
         let Ok(raw) = self.hypr_cmd("j/workspaces") else {
             return Vec::new();

@@ -176,8 +176,11 @@ pub fn notify_screenshot(path: &Path) {
             "Strawhat",
             "-i",
             "camera-photo",
-            "Скриншот сохранён",
-            &format!("{fname}\nСкопировано в буфер обмена"),
+            crate::i18n::tr("Скриншот сохранён", "Screenshot saved"),
+            &format!(
+                "{fname}\n{}",
+                crate::i18n::tr("Скопировано в буфер обмена", "Copied to clipboard")
+            ),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

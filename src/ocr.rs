@@ -641,8 +641,11 @@ pub fn pick_tesseract_langs(preferred: &str) -> Result<String, String> {
         .arg("--list-langs")
         .output()
         .map_err(|_| {
-            "ни PP-OCRv5 модели, ни tesseract не найдены. Запустите: strawhat ocr-install default"
-                .to_string()
+            crate::i18n::tr(
+                "ни PP-OCRv5 модели, ни tesseract не найдены. Запустите: strawhat ocr-install default",
+                "neither PP-OCRv5 models nor tesseract were found. Run: strawhat ocr-install default",
+            )
+            .to_string()
         })?;
     let listing = format!(
         "{}\n{}",
@@ -693,7 +696,13 @@ pub fn pick_tesseract_langs(preferred: &str) -> Result<String, String> {
     available
         .first()
         .map(|s| (*s).to_string())
-        .ok_or_else(|| "у tesseract не установлены языковые пакеты (или запустите `strawhat ocr-install default`)".to_string())
+        .ok_or_else(|| {
+            crate::i18n::tr(
+                "у tesseract не установлены языковые пакеты (или запустите `strawhat ocr-install default`)",
+                "tesseract has no language packs installed (or run `strawhat ocr-install default`)",
+            )
+            .to_string()
+        })
 }
 
 fn run_tesseract_ocr(pixmap: &Pixmap, preferred_langs: &str) -> Result<String, String> {
@@ -736,12 +745,16 @@ fn run_tesseract_ocr(pixmap: &Pixmap, preferred_langs: &str) -> Result<String, S
 
 pub fn notify_ocr(text: &str) {
     let summary = if text.is_empty() {
-        "Текст не найден"
+        crate::i18n::tr("Текст не найден", "No text found")
     } else {
-        "Текст скопирован (OCR)"
+        crate::i18n::tr("Текст скопирован (OCR)", "Text copied (OCR)")
     };
     let preview: String = if text.is_empty() {
-        "В выделенной области не удалось распознать текст".to_string()
+        crate::i18n::tr(
+            "В выделенной области не удалось распознать текст",
+            "Could not recognize any text in the selected region",
+        )
+        .to_string()
     } else {
         let one_line = text.replace('\n', " ");
         let mut s: String = one_line.chars().take(110).collect();

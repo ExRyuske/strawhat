@@ -42,23 +42,36 @@ pub enum ToolbarHit {
 }
 
 impl ToolbarHit {
-    pub fn tooltip(self) -> &'static str {
+    pub fn tooltip_for(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr_for;
         match self {
-            ToolbarHit::DragHandle => "Переместить панель",
-            ToolbarHit::Tool(ScreenshotTool::Select) => "Выделить область (1)",
-            ToolbarHit::Tool(ScreenshotTool::Ocr) => "Распознать текст — OCR (T)",
-            ToolbarHit::Tool(ScreenshotTool::Pen) => "Перо (2)",
-            ToolbarHit::Tool(ScreenshotTool::Arrow) => "Стрелка (3)",
-            ToolbarHit::Tool(ScreenshotTool::Rect) => "Рамка (4)",
-            ToolbarHit::Tool(ScreenshotTool::Highlighter) => "Маркер (5)",
-            ToolbarHit::Color(0) => "Красный",
-            ToolbarHit::Color(1) => "Жёлтый",
-            ToolbarHit::Color(2) => "Синий",
-            ToolbarHit::Color(3) => "Зелёный",
-            ToolbarHit::Color(_) => "Белый",
-            ToolbarHit::Undo => "Отменить (Ctrl+Z)",
-            ToolbarHit::Clear => "Очистить рисунки",
+            ToolbarHit::DragHandle => tr_for(lang, "Переместить панель", "Move toolbar"),
+            ToolbarHit::Tool(ScreenshotTool::Select) => {
+                tr_for(lang, "Выделить область (1)", "Select region (1)")
+            }
+            ToolbarHit::Tool(ScreenshotTool::Ocr) => tr_for(
+                lang,
+                "Распознать текст — OCR (T)",
+                "Recognize text — OCR (T)",
+            ),
+            ToolbarHit::Tool(ScreenshotTool::Pen) => tr_for(lang, "Перо (2)", "Pen (2)"),
+            ToolbarHit::Tool(ScreenshotTool::Arrow) => tr_for(lang, "Стрелка (3)", "Arrow (3)"),
+            ToolbarHit::Tool(ScreenshotTool::Rect) => tr_for(lang, "Рамка (4)", "Rectangle (4)"),
+            ToolbarHit::Tool(ScreenshotTool::Highlighter) => {
+                tr_for(lang, "Маркер (5)", "Highlighter (5)")
+            }
+            ToolbarHit::Color(0) => tr_for(lang, "Красный", "Red"),
+            ToolbarHit::Color(1) => tr_for(lang, "Жёлтый", "Yellow"),
+            ToolbarHit::Color(2) => tr_for(lang, "Синий", "Blue"),
+            ToolbarHit::Color(3) => tr_for(lang, "Зелёный", "Green"),
+            ToolbarHit::Color(_) => tr_for(lang, "Белый", "White"),
+            ToolbarHit::Undo => tr_for(lang, "Отменить (Ctrl+Z)", "Undo (Ctrl+Z)"),
+            ToolbarHit::Clear => tr_for(lang, "Очистить рисунки", "Clear annotations"),
         }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        self.tooltip_for(crate::i18n::current())
     }
 }
 
@@ -1283,8 +1296,12 @@ mod tests {
         assert!(!ss.set_hover(hit));
         ss.render(&mut canvas, 1.0, &mut text);
         assert_eq!(
-            ToolbarHit::Tool(ScreenshotTool::Ocr).tooltip(),
+            ToolbarHit::Tool(ScreenshotTool::Ocr).tooltip_for(crate::i18n::Lang::Ru),
             "Распознать текст — OCR (T)"
+        );
+        assert_eq!(
+            ToolbarHit::Tool(ScreenshotTool::Ocr).tooltip_for(crate::i18n::Lang::En),
+            "Recognize text — OCR (T)"
         );
         // Dragging toolbar clamps inside viewport
         let bar = ss.toolbar_rect.unwrap();
