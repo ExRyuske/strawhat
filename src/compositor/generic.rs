@@ -34,10 +34,6 @@ impl CompositorBackend for GenericWaylandBackend {
         }
     }
 
-    fn has_native_titlebars(&self) -> bool {
-        matches!(self.kind, DesktopKind::Kde | DesktopKind::Gnome)
-    }
-
     fn monitors(&self) -> Vec<MonitorInfo> {
         Vec::new()
     }

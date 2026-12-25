@@ -1187,3 +1187,43 @@ pub fn draw_tooltip_pill(
         false,
     );
 }
+
+pub fn render_snap_preview(pixmap: &mut Pixmap, rect: crate::ui::overview::RectF, scale: f32) {
+    pixmap.fill(Color::TRANSPARENT);
+    let s = scale.max(1.0);
+    let r = 12.0 * s;
+    draw_shadow_rounded_rect(pixmap, rect.x, rect.y, rect.w, rect.h, r, 4);
+    fill_rounded_rect(
+        pixmap,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        r,
+        theme::accent_alpha(56),
+    );
+    stroke_rounded_rect(
+        pixmap,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        r,
+        2.2 * s,
+        theme::accent(),
+    );
+    let mut pb = PathBuilder::new();
+    pb.move_to(rect.x + r, rect.y + 2.5 * s);
+    pb.line_to(rect.x + rect.w - r, rect.y + 2.5 * s);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(220, 236, 255, 110));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: 1.0 * s,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}

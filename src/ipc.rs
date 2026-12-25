@@ -43,14 +43,28 @@ pub enum WindowAction {
 pub enum IpcCommand {
     SuperTap,
     OpenOverview,
-    OverviewWorkspace { index: usize },
+    OverviewWorkspace {
+        index: usize,
+    },
     OpenApps,
-    OpenSettings,
-    Switcher { reverse: bool, hold: bool },
+    OpenSettings {
+        #[serde(default)]
+        tab: Option<String>,
+    },
+    Switcher {
+        reverse: bool,
+        hold: bool,
+        #[serde(default)]
+        same_app: bool,
+    },
     SwitcherClick,
     Close,
-    Search { query: String },
-    Window { action: WindowAction },
+    Search {
+        query: String,
+    },
+    Window {
+        action: WindowAction,
+    },
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -58,9 +72,25 @@ pub enum IpcCommand {
     ScreenshotOcr,
     ScreenshotFull,
     OcrFull,
-    DragUpdate { x: i32, y: i32 },
+    DragUpdate {
+        x: i32,
+        y: i32,
+    },
     DragEnd,
     WallpaperReload,
+    AiToggle,
+    AiAsk {
+        prompt: String,
+    },
+    AiStop,
+    AiClear,
+    AiListen {
+        mode: String,
+    },
+    AiAnnotate {
+        json: String,
+    },
+    AiStatus,
     Status,
     Quit,
 }

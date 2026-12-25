@@ -99,9 +99,10 @@ impl Drop for ShmBuffer {
 #[derive(Debug, Clone, Copy)]
 pub enum BufferSlot {
     Overlay(usize),
-    Titlebar(usize),
     SnapPreview(usize),
     Dock(usize),
+    AiOverlay(usize),
+    AiPrompt(usize),
     Capture,
 }
 

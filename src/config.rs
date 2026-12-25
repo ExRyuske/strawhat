@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +17,9 @@ pub struct ShortcutsConfig {
     pub overview: String,
     pub switcher_next: String,
     pub switcher_prev: String,
+    pub app_switcher_next: String,
+    pub app_switcher_prev: String,
+    pub ai_assistant: String,
     pub screenshot_region: String,
     pub screenshot_ocr: String,
     pub close_window: String,
@@ -31,6 +35,9 @@ impl Default for ShortcutsConfig {
             overview: "SUPER + Super_L".to_string(),
             switcher_next: "ALT + Tab".to_string(),
             switcher_prev: "ALT + SHIFT + Tab".to_string(),
+            app_switcher_next: "SUPER + Grave".to_string(),
+            app_switcher_prev: "SUPER + SHIFT + Grave".to_string(),
+            ai_assistant: "CTRL + Space".to_string(),
             screenshot_region: "SUPER + SHIFT + S".to_string(),
             screenshot_ocr: "SUPER + SHIFT + T".to_string(),
             close_window: "SUPER + Q".to_string(),
@@ -55,6 +62,24 @@ impl ShortcutsConfig {
                 "switcher_prev",
                 tr("Переключение окон (назад)", "Switch windows (previous)"),
                 &self.switcher_prev,
+            ),
+            (
+                "app_switcher_next",
+                tr("Окна одного приложения (вперёд)", "Same-app windows (next)"),
+                &self.app_switcher_next,
+            ),
+            (
+                "app_switcher_prev",
+                tr(
+                    "Окна одного приложения (назад)",
+                    "Same-app windows (previous)",
+                ),
+                &self.app_switcher_prev,
+            ),
+            (
+                "ai_assistant",
+                tr("ИИ-ассистент", "AI assistant"),
+                &self.ai_assistant,
             ),
             (
                 "overview",
@@ -107,6 +132,9 @@ impl ShortcutsConfig {
         match id {
             "switcher_next" => self.switcher_next = trimmed,
             "switcher_prev" => self.switcher_prev = trimmed,
+            "app_switcher_next" => self.app_switcher_next = trimmed,
+            "app_switcher_prev" => self.app_switcher_prev = trimmed,
+            "ai_assistant" => self.ai_assistant = trimmed,
             "overview" => self.overview = trimmed,
             "close_window" => self.close_window = trimmed,
             "screenshot_region" => self.screenshot_region = trimmed,
@@ -120,19 +148,27 @@ impl ShortcutsConfig {
         true
     }
 
-    pub fn switcher_hold_mod(&self) -> SwitcherHoldMod {
-        let first = self
-            .switcher_next
+    pub fn hold_mod_for(binding: &str, default: SwitcherHoldMod) -> SwitcherHoldMod {
+        let first = binding
             .split('+')
             .next()
-            .unwrap_or("ALT")
+            .unwrap_or("")
             .trim()
             .to_ascii_uppercase();
         match first.as_str() {
             "SUPER" | "META" | "MOD4" => SwitcherHoldMod::Super,
             "CTRL" | "CONTROL" => SwitcherHoldMod::Ctrl,
-            _ => SwitcherHoldMod::Alt,
+            "ALT" | "MOD1" => SwitcherHoldMod::Alt,
+            _ => default,
         }
+    }
+
+    pub fn switcher_hold_mod(&self) -> SwitcherHoldMod {
+        Self::hold_mod_for(&self.switcher_next, SwitcherHoldMod::Alt)
+    }
+
+    pub fn app_switcher_hold_mod(&self) -> SwitcherHoldMod {
+        Self::hold_mod_for(&self.app_switcher_next, SwitcherHoldMod::Super)
     }
 
     pub fn split_mods_key(binding: &str) -> (Vec<String>, String) {
@@ -154,21 +190,30 @@ impl ShortcutsConfig {
         )
     }
 
+    fn map_hypr_key(key: &str) -> String {
+        if key.eq_ignore_ascii_case("Grave") || key == "`" || key == "~" {
+            "code:49".to_string()
+        } else {
+            key.to_string()
+        }
+    }
+
     pub fn format_hypr_lua(binding: &str) -> String {
         let (mods, key) = Self::split_mods_key(binding);
         if key.is_empty() {
             return String::new();
         }
+        let k = Self::map_hypr_key(&key);
         if mods.is_empty() {
-            key
+            k
         } else {
-            format!("{} + {}", mods.join(" + "), key)
+            format!("{} + {k}", mods.join(" + "))
         }
     }
 
     pub fn format_hypr_conf(binding: &str) -> (String, String) {
         let (mods, key) = Self::split_mods_key(binding);
-        (mods.join(" "), key)
+        (mods.join(" "), Self::map_hypr_key(&key))
     }
 
     pub fn format_sway(binding: &str) -> String {
@@ -184,6 +229,7 @@ impl ShortcutsConfig {
             })
             .collect();
         let k = match key.as_str() {
+            "Grave" | "`" | "~" => "grave".to_string(),
             "Comma" => "comma".to_string(),
             "Period" => "period".to_string(),
             "Slash" => "slash".to_string(),
@@ -223,7 +269,13 @@ pub struct WallpaperEngineConfig {
     pub enabled: bool,
     pub bg: String,
     pub fps: u32,
+    pub volume: u32,
     pub silent: bool,
+    pub scaling: String,
+    pub pause_on_fullscreen: bool,
+    pub sync_steam_ui: bool,
+    pub properties: BTreeMap<String, BTreeMap<String, String>>,
+    pub monitors: BTreeMap<String, String>,
     pub extra_args: Vec<String>,
 }
 
@@ -233,8 +285,71 @@ impl Default for WallpaperEngineConfig {
             enabled: false,
             bg: String::new(),
             fps: 30,
+            volume: 50,
             silent: true,
+            scaling: "fill".to_string(),
+            pause_on_fullscreen: true,
+            sync_steam_ui: true,
+            properties: BTreeMap::new(),
+            monitors: BTreeMap::new(),
             extra_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiConfig {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub custom_cli_cmd: String,
+    pub computer_use_enabled: bool,
+    pub restore_cursor: bool,
+    pub allow_shell_tool: bool,
+    pub max_steps: u32,
+    pub screenshot_max_width: u32,
+    pub hud_text_enabled: bool,
+    pub voice_enabled: bool,
+    pub wake_word_enabled: bool,
+    pub wake_words: Vec<String>,
+    pub stt_backend: String,
+    pub stt_api_url: String,
+    pub stt_api_key: String,
+    pub stt_model: String,
+    pub system_prompt: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: "openai".to_string(),
+            model: "gpt-4o".to_string(),
+            base_url: String::new(),
+            api_key: String::new(),
+            custom_cli_cmd: String::new(),
+            computer_use_enabled: true,
+            restore_cursor: true,
+            allow_shell_tool: false,
+            max_steps: 12,
+            screenshot_max_width: 1280,
+            hud_text_enabled: true,
+            voice_enabled: false,
+            wake_word_enabled: true,
+            wake_words: vec![
+                "strawhat".to_string(),
+                "страухат".to_string(),
+                "строухэт".to_string(),
+                "шляпа".to_string(),
+                "ассистент".to_string(),
+                "эй ассистент".to_string(),
+            ],
+            stt_backend: "gigaam-v4".to_string(),
+            stt_api_url: String::new(),
+            stt_api_key: String::new(),
+            stt_model: "whisper-1".to_string(),
+            system_prompt: String::new(),
         }
     }
 }
@@ -250,6 +365,7 @@ pub struct Config {
     pub show_notifications: bool,
     pub window_mode: String,
     pub window_titlebar: bool,
+    pub csd_skip_classes: Vec<String>,
     pub wallpaper_path: Option<PathBuf>,
     pub snap_gap: i32,
     pub ocr_langs: String,
@@ -264,6 +380,7 @@ pub struct Config {
     pub focus_on_activate: bool,
     pub language: String,
     pub wallpaper_engine: WallpaperEngineConfig,
+    pub ai: AiConfig,
     pub shortcuts: ShortcutsConfig,
 }
 
@@ -278,6 +395,7 @@ impl Default for Config {
             show_notifications: true,
             window_mode: "floating".to_string(),
             window_titlebar: true,
+            csd_skip_classes: Vec::new(),
             wallpaper_path: None,
             snap_gap: 4,
             ocr_langs: "auto".to_string(),
@@ -292,6 +410,7 @@ impl Default for Config {
             focus_on_activate: true,
             language: "auto".to_string(),
             wallpaper_engine: WallpaperEngineConfig::default(),
+            ai: AiConfig::default(),
             shortcuts: ShortcutsConfig::default(),
         }
     }

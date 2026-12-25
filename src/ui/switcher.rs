@@ -31,6 +31,7 @@ pub struct SwitcherState {
     pub panel_rect: Option<RectF>,
     pub hold_mode: bool,
     pub hold_mod: SwitcherHoldMod,
+    pub same_app: bool,
     pub saw_hold_held: bool,
     pub got_initial_mods: bool,
     pub opened_at: Instant,
@@ -45,6 +46,7 @@ impl SwitcherState {
         reverse: bool,
         hold_mode: bool,
         hold_mod: SwitcherHoldMod,
+        same_app: bool,
     ) -> Self {
         for win in &mut windows {
             if let Some(pm) = win.thumbnail.take() {
@@ -75,6 +77,7 @@ impl SwitcherState {
             panel_rect: None,
             hold_mode,
             hold_mod,
+            same_app,
             saw_hold_held: false,
             got_initial_mods: false,
             opened_at: Instant::now(),
@@ -270,7 +273,19 @@ impl SwitcherState {
 
         // Selected window title header
         if let Some(sel_win) = self.windows.get(self.selected) {
-            let header_text = if self.multi_workspace && !sel_win.display_ws_id.is_empty() {
+            let header_text = if self.same_app {
+                let app_label = if sel_win.info.app_id.is_empty() {
+                    "App"
+                } else {
+                    &sel_win.info.app_id
+                };
+                format!(
+                    "{app_label} ({}/{}) — {}",
+                    self.selected + 1,
+                    total,
+                    sel_win.info.title
+                )
+            } else if self.multi_workspace && !sel_win.display_ws_id.is_empty() {
                 format!("{}  •  {}", sel_win.info.title, sel_win.display_ws_id)
             } else {
                 sel_win.info.title.clone()
@@ -536,6 +551,7 @@ mod tests {
             false,
             true,
             SwitcherHoldMod::Alt,
+            false,
         );
         assert_eq!(sw.selected, 1);
         sw.step(false);
@@ -550,6 +566,7 @@ mod tests {
             true,
             true,
             SwitcherHoldMod::Alt,
+            false,
         );
         assert_eq!(sw_rev.selected, 2);
     }
@@ -561,6 +578,7 @@ mod tests {
             false,
             true,
             SwitcherHoldMod::Alt,
+            false,
         );
         sw.selected = 2;
         assert!(sw.remove_window_by_id("0x2"));
@@ -577,7 +595,7 @@ mod tests {
     #[test]
     fn switcher_wraps_many_windows_into_multiple_rows_and_exposes_close_button() {
         let wins: Vec<SwitcherWindow> = (0..10).map(dummy_win).collect();
-        let mut sw = SwitcherState::new(wins, false, true, SwitcherHoldMod::Alt);
+        let mut sw = SwitcherState::new(wins, false, true, SwitcherHoldMod::Alt, false);
         sw.anim_progress = 1.0;
         let mut canvas = Pixmap::new(1280, 800).unwrap();
         let mut text = TextRenderer::new();
@@ -623,7 +641,7 @@ mod tests {
                 w
             })
             .collect();
-        let mut sw = SwitcherState::new(wins, false, true, SwitcherHoldMod::Alt);
+        let mut sw = SwitcherState::new(wins, false, true, SwitcherHoldMod::Alt, false);
         let mut canvas = Pixmap::new(3440, 1440).unwrap();
         let mut text = TextRenderer::new();
         let mut icons = IconCache::new();

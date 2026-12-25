@@ -1,20 +1,133 @@
 use crate::config::Config;
 use crate::i18n::tr;
 use crate::ui::draw::{
-    draw_close_icon, draw_gear_icon, draw_pixmap_cover_rounded, draw_shadow_rounded_rect,
-    fill_rounded_rect, stroke_rounded_rect, theme, TextRenderer,
+    draw_close_icon, draw_gear_icon, draw_shadow_rounded_rect, fill_rect, fill_rounded_rect,
+    stroke_rounded_rect, theme, TextRenderer,
 };
 use crate::ui::overview::{ease_out_quart, RectF};
-use crate::ui::wallpaper::load_and_scale_image;
-use crate::wallpaper_engine::{self, WpeItem};
-use std::collections::HashMap;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
+use crate::wallpaper_engine::{self, SteamWpeState};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
     Shortcuts,
     Wallpapers,
+    Assistant,
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTextField {
+    AiModel,
+    AiBaseUrl,
+    AiApiKey,
+    AiCustomCli,
+    AiWakeWords,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsDropdown {
+    AiProvider,
+}
+
+pub const AI_PROVIDERS: &[(&str, &str, &str, &str)] = &[
+    ("openai", "OpenAI (API)", "OpenAI (API)", "gpt-4o"),
+    (
+        "openai-compat",
+        "OpenAI-совм. (OpenRouter, DeepSeek…)",
+        "OpenAI-compat (OpenRouter, DeepSeek…)",
+        "gpt-4o-mini",
+    ),
+    (
+        "anthropic",
+        "Anthropic Claude (API)",
+        "Anthropic Claude (API)",
+        "claude-sonnet-4-20250514",
+    ),
+    (
+        "gemini",
+        "Google Gemini (API)",
+        "Google Gemini (API)",
+        "gemini-2.5-flash",
+    ),
+    (
+        "ollama",
+        "Ollama (локально)",
+        "Ollama (local)",
+        "llama3.2-vision",
+    ),
+    (
+        "codex-cli",
+        "Codex CLI (подписка)",
+        "Codex CLI (subscription)",
+        "codex",
+    ),
+    (
+        "claude-cli",
+        "Claude Code CLI (подписка)",
+        "Claude Code CLI (subscription)",
+        "claude",
+    ),
+    (
+        "gemini-cli",
+        "Gemini CLI (подписка)",
+        "Gemini CLI (subscription)",
+        "gemini",
+    ),
+    (
+        "custom-cli",
+        "Своя CLI-команда",
+        "Custom CLI command",
+        "custom",
+    ),
+];
+
+pub fn provider_label(id: &str) -> &'static str {
+    for &(pid, ru, en, _) in AI_PROVIDERS {
+        if pid == id {
+            return tr(ru, en);
+        }
+    }
+    tr("OpenAI-совм.", "OpenAI-compat")
+}
+
+pub fn provider_default_model(id: &str) -> &'static str {
+    for &(pid, _, _, model) in AI_PROVIDERS {
+        if pid == id {
+            return model;
+        }
+    }
+    "gpt-4o-mini"
+}
+
+pub fn is_known_default_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    trimmed.is_empty() || AI_PROVIDERS.iter().any(|(_, _, _, m)| *m == trimmed)
+}
+
+pub fn visible_ai_fields(provider: &str) -> Vec<SettingsTextField> {
+    let p = provider.to_ascii_lowercase();
+    let mut fields = vec![SettingsTextField::AiModel];
+    if matches!(
+        p.as_str(),
+        "openai" | "openai-compat" | "anthropic" | "gemini" | "ollama"
+    ) {
+        fields.push(SettingsTextField::AiBaseUrl);
+    }
+    if matches!(
+        p.as_str(),
+        "openai" | "openai-compat" | "anthropic" | "gemini"
+    ) {
+        fields.push(SettingsTextField::AiApiKey);
+    }
+    if p == "custom-cli" {
+        fields.push(SettingsTextField::AiCustomCli);
+    }
+    fields.push(SettingsTextField::AiWakeWords);
+    fields
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +137,18 @@ pub enum SettingsHit {
     Language(String),
     Toggle(String),
     ShortcutRow(String),
-    WpeSelect(String),
-    WpeToggleSilent,
+    WpeLaunchSteamUi,
+    WpeSyncNow,
     WpeStop,
-    WpeRefresh,
+    WpeToggleSteamSync,
+    AiProviderDropdown,
+    AiSelectProvider(String),
+    AiTextField(SettingsTextField),
+    AiToggleApiKeyVisibility,
+    AiToggle(String),
+    AiOpenPrompt,
+    AiInstallGigaAm,
+    AiClearScreen,
     ResetDefaults,
     Done,
 }
@@ -43,10 +164,15 @@ pub struct SettingsState {
     pub anim_progress: f32,
     pub panel_rect: Option<RectF>,
     pub hit_regions: Vec<(RectF, SettingsHit)>,
-    pub wpe_items: Vec<WpeItem>,
-    pub wpe_thumbs: HashMap<String, Option<Pixmap>>,
-    pub wpe_installed: bool,
+    pub open_dropdown: Option<SettingsDropdown>,
+    pub focused_field: Option<SettingsTextField>,
+    pub field_all_selected: bool,
+    pub api_key_visible: bool,
+    pub caret_visible: bool,
     pub wpe_loaded: bool,
+    pub wpe_steam_ui_available: bool,
+    pub wpe_engine_cli_available: bool,
+    pub wpe_steam_state: Option<SteamWpeState>,
 }
 
 impl SettingsState {
@@ -62,10 +188,15 @@ impl SettingsState {
             anim_progress: 0.0,
             panel_rect: None,
             hit_regions: Vec::new(),
-            wpe_items: Vec::new(),
-            wpe_thumbs: HashMap::new(),
-            wpe_installed: false,
+            open_dropdown: None,
+            focused_field: None,
+            field_all_selected: false,
+            api_key_visible: false,
+            caret_visible: true,
             wpe_loaded: false,
+            wpe_steam_ui_available: false,
+            wpe_engine_cli_available: false,
+            wpe_steam_state: None,
         }
     }
 
@@ -76,9 +207,15 @@ impl SettingsState {
     }
 
     pub fn refresh_wpe(&mut self) {
-        self.wpe_installed = wallpaper_engine::is_installed();
-        self.wpe_items = wallpaper_engine::discover_workshop_items();
-        self.wpe_thumbs.clear();
+        self.wpe_engine_cli_available = wallpaper_engine::is_installed();
+        if let Some(install) = wallpaper_engine::find_steam_wpe_install_dir() {
+            self.wpe_steam_ui_available = true;
+            let cfg_path = install.join("config.json");
+            self.wpe_steam_state = wallpaper_engine::parse_steam_wpe_config(&cfg_path, &install);
+        } else {
+            self.wpe_steam_ui_available = false;
+            self.wpe_steam_state = None;
+        }
         self.wpe_loaded = true;
     }
 
@@ -86,6 +223,9 @@ impl SettingsState {
         if self.tab != tab {
             self.tab = tab;
             self.recording_id = None;
+            self.open_dropdown = None;
+            self.focused_field = None;
+            self.field_all_selected = false;
             self.selected_idx = 0;
             self.scroll_y = 0.0;
             self.status_msg = None;
@@ -101,6 +241,8 @@ impl SettingsState {
     }
 
     pub fn start_recording(&mut self, id: String) {
+        self.open_dropdown = None;
+        self.focused_field = None;
         self.recording_id = Some(id);
         self.status_msg = None;
     }
@@ -141,13 +283,17 @@ impl SettingsState {
         let sh = pixmap.height() as f32;
         let s = scale.max(1.0);
         let ease = ease_out_quart(self.anim_progress.clamp(0.0, 1.0));
-        let pop = 0.96 + 0.04 * ease;
+        let pop = 0.97 + 0.03 * ease;
 
         // Soft dimmed modal backdrop
-        pixmap.fill(Color::from_rgba8(8, 10, 15, (150.0 * ease).round() as u8));
+        pixmap.fill(Color::from_rgba8(8, 10, 15, (152.0 * ease).round() as u8));
 
-        let base_w = (sw * 0.62).clamp(520.0 * s, 720.0 * s).min(sw - 40.0 * s);
-        let base_h = (sh * 0.78).clamp(420.0 * s, 660.0 * s).min(sh - 40.0 * s);
+        let base_w = (sw * 0.68)
+            .clamp(620.0 * s, 820.0 * s)
+            .min((sw - 36.0 * s).max(320.0));
+        let base_h = (sh * 0.82)
+            .clamp(480.0 * s, 720.0 * s)
+            .min((sh - 36.0 * s).max(320.0));
         let pw = base_w * pop;
         let ph = base_h * pop;
         let px = (sw - pw) * 0.5;
@@ -165,9 +311,9 @@ impl SettingsState {
         fill_rounded_rect(pixmap, px, py, pw, ph, pr, theme::dock_bg());
         stroke_rounded_rect(pixmap, px, py, pw, ph, pr, 1.2 * ps, theme::border());
 
-        // Header (title + close button)
+        // Header
         let pad_x = 24.0 * ps;
-        let hdr_h = 62.0 * ps;
+        let hdr_h = 56.0 * ps;
         draw_gear_icon(
             pixmap,
             px + pad_x + 10.0 * ps,
@@ -175,13 +321,49 @@ impl SettingsState {
             9.5 * ps,
             theme::accent(),
         );
+        let title_str = tr("Настройки", "Settings");
+        let title_x = px + pad_x + 28.0 * ps;
+        let title_w = text.measure(title_str, 18.0 * ps, true);
         text.draw(
             pixmap,
-            tr("Настройки", "Settings"),
-            px + pad_x + 28.0 * ps,
+            title_str,
+            title_x,
             py + hdr_h * 0.5 + 6.0 * ps,
             18.0 * ps,
             theme::text(),
+            true,
+        );
+
+        let ver_txt = concat!("v", env!("CARGO_PKG_VERSION"));
+        let ver_w = text.measure(ver_txt, 10.5 * ps, true) + 12.0 * ps;
+        let ver_x = title_x + title_w + 10.0 * ps;
+        let ver_y = py + hdr_h * 0.5 - 9.0 * ps;
+        fill_rounded_rect(
+            pixmap,
+            ver_x,
+            ver_y,
+            ver_w,
+            18.0 * ps,
+            9.0 * ps,
+            theme::surface(),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            ver_x,
+            ver_y,
+            ver_w,
+            18.0 * ps,
+            9.0 * ps,
+            1.0 * ps,
+            theme::border_subtle(),
+        );
+        text.draw_centered(
+            pixmap,
+            ver_txt,
+            ver_x + ver_w * 0.5,
+            ver_y + 12.6 * ps,
+            10.5 * ps,
+            theme::text_muted(),
             true,
         );
 
@@ -223,57 +405,79 @@ impl SettingsState {
         );
         self.hit_regions.push((crect, SettingsHit::Close));
 
-        // Tab bar (General | Shortcuts | Wallpapers)
-        let tab_y = py + hdr_h;
-        let tab_h = 30.0 * ps;
+        // Full-width segmented tab bar
+        let tray_x = px + pad_x;
+        let tray_y = py + hdr_h;
+        let tray_w = pw - pad_x * 2.0;
+        let tray_h = 36.0 * ps;
+        let tray_pad = 3.0 * ps;
+        fill_rounded_rect(
+            pixmap,
+            tray_x,
+            tray_y,
+            tray_w,
+            tray_h,
+            10.0 * ps,
+            theme::card_bg(),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            tray_x,
+            tray_y,
+            tray_w,
+            tray_h,
+            10.0 * ps,
+            1.0 * ps,
+            theme::border_subtle(),
+        );
         let tabs = [
             (SettingsTab::General, tr("Общие", "General")),
             (SettingsTab::Shortcuts, tr("Горячие клавиши", "Shortcuts")),
             (SettingsTab::Wallpapers, tr("Обои", "Wallpapers")),
+            (SettingsTab::Assistant, tr("ИИ-ассистент", "AI Assistant")),
         ];
-        let mut tx = px + pad_x;
-        for (tab_kind, tab_lbl) in tabs {
-            let active = self.tab == tab_kind;
-            let hov = matches!(self.hover, Some(SettingsHit::Tab(t)) if t == tab_kind);
-            let tab_w = text.measure(tab_lbl, 12.5 * ps, active) + 24.0 * ps;
+        let seg_w = (tray_w - tray_pad * 2.0) / tabs.len() as f32;
+        let seg_h = tray_h - tray_pad * 2.0;
+        for (idx, (tab_kind, tab_lbl)) in tabs.iter().enumerate() {
+            let active = self.tab == *tab_kind;
+            let hov = matches!(self.hover, Some(SettingsHit::Tab(t)) if t == *tab_kind);
             let trect = RectF {
-                x: tx,
-                y: tab_y,
-                w: tab_w,
-                h: tab_h,
+                x: tray_x + tray_pad + idx as f32 * seg_w,
+                y: tray_y + tray_pad,
+                w: seg_w,
+                h: seg_h,
             };
-            fill_rounded_rect(
-                pixmap,
-                trect.x,
-                trect.y,
-                trect.w,
-                trect.h,
-                tab_h * 0.5,
-                if active {
-                    theme::accent_soft()
-                } else if hov {
-                    theme::surface_hover()
-                } else {
-                    theme::surface()
-                },
-            );
-            stroke_rounded_rect(
-                pixmap,
-                trect.x,
-                trect.y,
-                trect.w,
-                trect.h,
-                tab_h * 0.5,
-                if active { 1.2 * ps } else { 1.0 * ps },
-                if active {
-                    theme::accent()
-                } else {
-                    theme::border_subtle()
-                },
-            );
+            if active || hov {
+                fill_rounded_rect(
+                    pixmap,
+                    trect.x,
+                    trect.y,
+                    trect.w,
+                    trect.h,
+                    7.5 * ps,
+                    if active {
+                        theme::accent_soft()
+                    } else {
+                        theme::surface_hover()
+                    },
+                );
+            }
+            if active {
+                stroke_rounded_rect(
+                    pixmap,
+                    trect.x,
+                    trect.y,
+                    trect.w,
+                    trect.h,
+                    7.5 * ps,
+                    1.1 * ps,
+                    theme::accent(),
+                );
+            }
+            let disp = text.ellipsize(tab_lbl, trect.w - 14.0 * ps, 12.5 * ps, active);
             text.draw_centered(
                 pixmap,
-                tab_lbl,
+                &disp,
                 trect.x + trect.w * 0.5,
                 trect.y + trect.h * 0.5 + 4.3 * ps,
                 12.5 * ps,
@@ -284,862 +488,119 @@ impl SettingsState {
                 },
                 active,
             );
-            self.hit_regions.push((trect, SettingsHit::Tab(tab_kind)));
-            tx += tab_w + 8.0 * ps;
+            self.hit_regions.push((trect, SettingsHit::Tab(*tab_kind)));
         }
 
-        let hint = match self.tab {
-            SettingsTab::General => tr("Изменения применяются сразу", "Changes apply immediately"),
-            SettingsTab::Shortcuts => tr(
-                "Кликните для записи (Esc — отмена)",
-                "Click to rebind (Esc to cancel)",
-            ),
-            SettingsTab::Wallpapers => "Wallpaper Engine",
+        // Viewport bounds + crisp divider lines
+        let div_top_y = tray_y + tray_h + 12.0 * ps;
+        let footer_h = 60.0 * ps;
+        let foot_y = py + ph - footer_h;
+        fill_rect(
+            pixmap,
+            px + pad_x,
+            div_top_y,
+            tray_w,
+            1.0,
+            theme::border_subtle(),
+        );
+        fill_rect(
+            pixmap,
+            px + pad_x,
+            foot_y,
+            tray_w,
+            1.0,
+            theme::border_subtle(),
+        );
+
+        let list_x = px + pad_x;
+        let list_top = div_top_y + 10.0 * ps;
+        let list_w = tray_w;
+        let list_h = (foot_y - 10.0 * ps - list_top).max(80.0 * ps);
+
+        // Two-pass layout helper: measure total_h first so eff_w accounts for scrollbar cleanly.
+        let total_h = self.measure_tab_height(ps, config);
+        self.max_scroll_y = (total_h - list_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+        let eff_w = if self.max_scroll_y > 1.0 {
+            list_w - 14.0 * ps
+        } else {
+            list_w
         };
-        let hint_x = tx + 4.0 * ps;
-        let hint_max = px + pw - pad_x - hint_x;
-        if hint_max >= 80.0 * ps {
-            let hint_disp = text.ellipsize(hint, hint_max, 11.5 * ps, false);
-            text.draw(
-                pixmap,
-                &hint_disp,
-                hint_x,
-                tab_y + tab_h * 0.5 + 4.0 * ps,
-                11.5 * ps,
-                theme::text_muted(),
-                false,
+
+        // Pixel-perfect offscreen viewport clipping: rows can NEVER bleed into tabs or footer!
+        let mut open_anchor: Option<(SettingsDropdown, RectF)> = None;
+        let cw = list_w.ceil().max(1.0) as u32;
+        let ch = list_h.ceil().max(1.0) as u32;
+        if let Some(mut content_pm) = Pixmap::new(cw, ch) {
+            let sy = -self.scroll_y;
+            match self.tab {
+                SettingsTab::General => {
+                    self.render_general_tab(
+                        &mut content_pm,
+                        ps,
+                        eff_w,
+                        list_x,
+                        list_top,
+                        list_h,
+                        sy,
+                        text,
+                        config,
+                    );
+                }
+                SettingsTab::Shortcuts => {
+                    self.render_shortcuts_tab(
+                        &mut content_pm,
+                        ps,
+                        eff_w,
+                        list_x,
+                        list_top,
+                        list_h,
+                        sy,
+                        text,
+                        config,
+                    );
+                }
+                SettingsTab::Wallpapers => {
+                    self.render_wallpapers_tab(
+                        &mut content_pm,
+                        ps,
+                        eff_w,
+                        list_x,
+                        list_top,
+                        list_h,
+                        sy,
+                        text,
+                        config,
+                    );
+                }
+                SettingsTab::Assistant => {
+                    open_anchor = self.render_assistant_tab(
+                        &mut content_pm,
+                        ps,
+                        eff_w,
+                        list_x,
+                        list_top,
+                        list_h,
+                        sy,
+                        text,
+                        config,
+                    );
+                }
+            }
+            pixmap.draw_pixmap(
+                list_x.round() as i32,
+                list_top.round() as i32,
+                content_pm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
             );
         }
 
-        // Scrollable content area
-        let list_top = tab_y + tab_h + 14.0 * ps;
-        let footer_h = 64.0 * ps;
-        let list_h = (py + ph - footer_h - list_top).max(80.0 * ps);
-        let list_w = pw - pad_x * 2.0;
-        let row_h = 46.0 * ps;
-        let row_gap = 8.0 * ps;
-        let mut total_h = 0.0f32;
-
-        match self.tab {
-            SettingsTab::General => {
-                let total_rows = 1 + config.toggle_items().len();
-                total_h = total_rows as f32 * row_h + total_rows.saturating_sub(1) as f32 * row_gap;
-                self.max_scroll_y = (total_h - list_h).max(0.0);
-                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-
-                let list_right_pad = if self.max_scroll_y > 1.0 {
-                    12.0 * ps
-                } else {
-                    0.0
-                };
-                let eff_w = list_w - list_right_pad;
-
-                // Row 0: Interface language selector
-                let ry0 = list_top - self.scroll_y;
-                if ry0 + row_h >= list_top && ry0 <= list_top + list_h {
-                    let rrect = RectF {
-                        x: px + pad_x,
-                        y: ry0,
-                        w: eff_w,
-                        h: row_h,
-                    };
-                    let is_sel = self.selected_idx == 0;
-                    fill_rounded_rect(
-                        pixmap,
-                        rrect.x,
-                        rrect.y,
-                        rrect.w,
-                        rrect.h,
-                        11.0 * ps,
-                        theme::surface(),
-                    );
-                    stroke_rounded_rect(
-                        pixmap,
-                        rrect.x,
-                        rrect.y,
-                        rrect.w,
-                        rrect.h,
-                        11.0 * ps,
-                        if is_sel { 1.6 * ps } else { 1.0 * ps },
-                        if is_sel {
-                            theme::accent()
-                        } else {
-                            theme::border_subtle()
-                        },
-                    );
-
-                    let norm_lang = match config.language.trim().to_ascii_lowercase().as_str() {
-                        "ru" | "rus" | "russian" => "ru",
-                        "en" | "eng" | "english" => "en",
-                        _ => "auto",
-                    };
-                    let langs = [("auto", tr("Авто", "Auto")), ("en", "EN"), ("ru", "RU")];
-                    let seg_fs = 11.5 * ps;
-                    let seg_h = 24.0 * ps;
-                    let seg_pad = 3.0 * ps;
-                    let seg_ws: Vec<f32> = langs
-                        .iter()
-                        .map(|(_, lbl)| {
-                            (text.measure(lbl, seg_fs, true) + 18.0 * ps).max(40.0 * ps)
-                        })
-                        .collect();
-                    let pill_w = seg_ws.iter().sum::<f32>() + seg_pad * 2.0;
-                    let pill_h = seg_h + seg_pad * 2.0;
-                    let pill_x = rrect.x + rrect.w - pill_w - 10.0 * ps;
-                    let pill_y = rrect.y + (rrect.h - pill_h) * 0.5;
-
-                    let lbl_max = (pill_x - rrect.x - 24.0 * ps).max(60.0);
-                    let lbl_disp = text.ellipsize(
-                        tr("Язык интерфейса", "Interface language"),
-                        lbl_max,
-                        13.5 * ps,
-                        false,
-                    );
-                    text.draw(
-                        pixmap,
-                        &lbl_disp,
-                        rrect.x + 14.0 * ps,
-                        rrect.y + rrect.h * 0.5 + 4.8 * ps,
-                        13.5 * ps,
-                        theme::text(),
-                        false,
-                    );
-
-                    fill_rounded_rect(
-                        pixmap,
-                        pill_x,
-                        pill_y,
-                        pill_w,
-                        pill_h,
-                        pill_h * 0.5,
-                        theme::card_bg(),
-                    );
-                    stroke_rounded_rect(
-                        pixmap,
-                        pill_x,
-                        pill_y,
-                        pill_w,
-                        pill_h,
-                        pill_h * 0.5,
-                        1.0 * ps,
-                        theme::border(),
-                    );
-                    let cy0 = ry0.max(list_top);
-                    let cy1 = (ry0 + row_h).min(list_top + list_h);
-                    let mut sx = pill_x + seg_pad;
-                    for ((code, lbl), sw_i) in langs.iter().zip(seg_ws.iter()) {
-                        let srect = RectF {
-                            x: sx,
-                            y: pill_y + seg_pad,
-                            w: *sw_i,
-                            h: seg_h,
-                        };
-                        let active = norm_lang == *code;
-                        let hov =
-                            matches!(&self.hover, Some(SettingsHit::Language(h)) if h == code);
-                        if active || hov {
-                            fill_rounded_rect(
-                                pixmap,
-                                srect.x,
-                                srect.y,
-                                srect.w,
-                                srect.h,
-                                seg_h * 0.5,
-                                if active {
-                                    theme::accent()
-                                } else {
-                                    theme::surface_hover()
-                                },
-                            );
-                        }
-                        text.draw_centered(
-                            pixmap,
-                            lbl,
-                            srect.x + srect.w * 0.5,
-                            srect.y + srect.h * 0.5 + 3.9 * ps,
-                            seg_fs,
-                            if active {
-                                theme::accent_fg()
-                            } else {
-                                theme::text()
-                            },
-                            active,
-                        );
-                        let h_y0 = srect.y.max(cy0);
-                        let h_y1 = (srect.y + srect.h).min(cy1);
-                        if h_y1 > h_y0 {
-                            self.hit_regions.push((
-                                RectF {
-                                    x: srect.x,
-                                    y: h_y0,
-                                    w: srect.w,
-                                    h: h_y1 - h_y0,
-                                },
-                                SettingsHit::Language((*code).to_string()),
-                            ));
-                        }
-                        sx += *sw_i;
-                    }
-                }
-
-                // Rows 1..=N: Toggle switches
-                let toggles = config.toggle_items();
-                for (ti, (id, label, enabled)) in toggles.iter().enumerate() {
-                    let row_idx = ti + 1;
-                    let ry = list_top + row_idx as f32 * (row_h + row_gap) - self.scroll_y;
-                    if ry + row_h < list_top || ry > list_top + list_h {
-                        continue;
-                    }
-                    let rrect = RectF {
-                        x: px + pad_x,
-                        y: ry,
-                        w: eff_w,
-                        h: row_h,
-                    };
-                    let is_sel = row_idx == self.selected_idx;
-                    let is_hov = matches!(&self.hover, Some(SettingsHit::Toggle(h)) if h == id);
-                    fill_rounded_rect(
-                        pixmap,
-                        rrect.x,
-                        rrect.y,
-                        rrect.w,
-                        rrect.h,
-                        11.0 * ps,
-                        if is_hov {
-                            theme::surface_hover()
-                        } else {
-                            theme::surface()
-                        },
-                    );
-                    stroke_rounded_rect(
-                        pixmap,
-                        rrect.x,
-                        rrect.y,
-                        rrect.w,
-                        rrect.h,
-                        11.0 * ps,
-                        if is_sel { 1.6 * ps } else { 1.0 * ps },
-                        if is_sel {
-                            theme::accent()
-                        } else {
-                            theme::border_subtle()
-                        },
-                    );
-
-                    let sw_w = 42.0 * ps;
-                    let sw_h = 24.0 * ps;
-                    let sw_x = rrect.x + rrect.w - sw_w - 12.0 * ps;
-                    let sw_y = rrect.y + (rrect.h - sw_h) * 0.5;
-
-                    let lbl_max = (sw_x - rrect.x - 24.0 * ps).max(60.0);
-                    let lbl_disp = text.ellipsize(label, lbl_max, 13.5 * ps, false);
-                    text.draw(
-                        pixmap,
-                        &lbl_disp,
-                        rrect.x + 14.0 * ps,
-                        rrect.y + rrect.h * 0.5 + 4.8 * ps,
-                        13.5 * ps,
-                        theme::text(),
-                        false,
-                    );
-
-                    fill_rounded_rect(
-                        pixmap,
-                        sw_x,
-                        sw_y,
-                        sw_w,
-                        sw_h,
-                        sw_h * 0.5,
-                        if *enabled {
-                            theme::accent()
-                        } else {
-                            theme::card_bg()
-                        },
-                    );
-                    if !*enabled {
-                        stroke_rounded_rect(
-                            pixmap,
-                            sw_x,
-                            sw_y,
-                            sw_w,
-                            sw_h,
-                            sw_h * 0.5,
-                            1.0 * ps,
-                            theme::border(),
-                        );
-                    }
-                    let knob_r = 8.5 * ps;
-                    let kx = if *enabled {
-                        sw_x + sw_w - sw_h * 0.5
-                    } else {
-                        sw_x + sw_h * 0.5
-                    };
-                    let ky = sw_y + sw_h * 0.5;
-                    let mut pb = PathBuilder::new();
-                    pb.push_circle(kx, ky, knob_r);
-                    if let Some(p) = pb.finish() {
-                        let mut paint = Paint::default();
-                        paint.set_color(if *enabled {
-                            theme::accent_fg()
-                        } else {
-                            theme::text_muted()
-                        });
-                        paint.anti_alias = true;
-                        pixmap.fill_path(
-                            &p,
-                            &paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
-                    }
-
-                    let cy0 = ry.max(list_top);
-                    let cy1 = (ry + row_h).min(list_top + list_h);
-                    self.hit_regions.push((
-                        RectF {
-                            x: rrect.x,
-                            y: cy0,
-                            w: rrect.w,
-                            h: (cy1 - cy0).max(1.0),
-                        },
-                        SettingsHit::Toggle((*id).to_string()),
-                    ));
-                }
-            }
-            SettingsTab::Shortcuts => {
-                let entries = config.shortcuts.entries();
-                total_h =
-                    entries.len() as f32 * row_h + entries.len().saturating_sub(1) as f32 * row_gap;
-                self.max_scroll_y = (total_h - list_h).max(0.0);
-                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-
-                let list_right_pad = if self.max_scroll_y > 1.0 {
-                    12.0 * ps
-                } else {
-                    0.0
-                };
-                let eff_w = list_w - list_right_pad;
-
-                for (i, (id, label, binding)) in entries.iter().enumerate() {
-                    let ry = list_top + i as f32 * (row_h + row_gap) - self.scroll_y;
-                    if ry + row_h < list_top || ry > list_top + list_h {
-                        continue;
-                    }
-                    let rrect = RectF {
-                        x: px + pad_x,
-                        y: ry,
-                        w: eff_w,
-                        h: row_h,
-                    };
-                    let is_rec = self.recording_id.as_deref() == Some(*id);
-                    let is_sel = i == self.selected_idx;
-                    let is_hov =
-                        matches!(&self.hover, Some(SettingsHit::ShortcutRow(h)) if h == id);
-
-                    fill_rounded_rect(
-                        pixmap,
-                        rrect.x,
-                        rrect.y,
-                        rrect.w,
-                        rrect.h,
-                        11.0 * ps,
-                        if is_rec {
-                            theme::accent_alpha(48)
-                        } else if is_hov {
-                            theme::surface_hover()
-                        } else {
-                            theme::surface()
-                        },
-                    );
-                    stroke_rounded_rect(
-                        pixmap,
-                        rrect.x,
-                        rrect.y,
-                        rrect.w,
-                        rrect.h,
-                        11.0 * ps,
-                        if is_rec || is_sel { 1.6 * ps } else { 1.0 * ps },
-                        if is_rec || is_sel {
-                            theme::accent()
-                        } else {
-                            theme::border_subtle()
-                        },
-                    );
-
-                    let key_label = if is_rec {
-                        tr("Нажмите клавиши…", "Press keys…").to_string()
-                    } else {
-                        (*binding).to_string()
-                    };
-                    let key_fs = 12.0 * ps;
-                    let pill_w = (text.measure(&key_label, key_fs, true) + 24.0 * ps)
-                        .clamp(92.0 * ps, eff_w * 0.50);
-                    let pill_h = 28.0 * ps;
-                    let pill_x = rrect.x + rrect.w - pill_w - 10.0 * ps;
-                    let pill_y = rrect.y + (rrect.h - pill_h) * 0.5;
-
-                    let lbl_max = (pill_x - rrect.x - 24.0 * ps).max(60.0);
-                    let lbl_disp = text.ellipsize(label, lbl_max, 13.5 * ps, false);
-                    text.draw(
-                        pixmap,
-                        &lbl_disp,
-                        rrect.x + 14.0 * ps,
-                        rrect.y + rrect.h * 0.5 + 4.8 * ps,
-                        13.5 * ps,
-                        theme::text(),
-                        false,
-                    );
-
-                    fill_rounded_rect(
-                        pixmap,
-                        pill_x,
-                        pill_y,
-                        pill_w,
-                        pill_h,
-                        8.0 * ps,
-                        if is_rec {
-                            theme::accent()
-                        } else {
-                            theme::card_bg()
-                        },
-                    );
-                    stroke_rounded_rect(
-                        pixmap,
-                        pill_x,
-                        pill_y,
-                        pill_w,
-                        pill_h,
-                        8.0 * ps,
-                        1.0 * ps,
-                        if is_rec {
-                            theme::accent()
-                        } else {
-                            theme::border()
-                        },
-                    );
-                    let key_disp = text.ellipsize(&key_label, pill_w - 14.0 * ps, key_fs, true);
-                    text.draw_centered(
-                        pixmap,
-                        &key_disp,
-                        pill_x + pill_w * 0.5,
-                        pill_y + pill_h * 0.5 + 4.1 * ps,
-                        key_fs,
-                        if is_rec {
-                            theme::accent_fg()
-                        } else {
-                            theme::text()
-                        },
-                        true,
-                    );
-
-                    let cy0 = ry.max(list_top);
-                    let cy1 = (ry + row_h).min(list_top + list_h);
-                    self.hit_regions.push((
-                        RectF {
-                            x: rrect.x,
-                            y: cy0,
-                            w: rrect.w,
-                            h: (cy1 - cy0).max(1.0),
-                        },
-                        SettingsHit::ShortcutRow((*id).to_string()),
-                    ));
-                }
-            }
-            SettingsTab::Wallpapers => {
-                // Action toolbar: active status + Mute | Stop | Refresh
-                let bar_h = 34.0 * ps;
-                let bar_y = list_top;
-                let mut rx = px + pw - pad_x;
-
-                let ref_lbl = tr("Обновить", "Refresh");
-                let ref_w = text.measure(ref_lbl, 11.5 * ps, false) + 20.0 * ps;
-                rx -= ref_w;
-                let ref_rect = RectF {
-                    x: rx,
-                    y: bar_y + 3.0 * ps,
-                    w: ref_w,
-                    h: bar_h - 6.0 * ps,
-                };
-                let ref_hov = matches!(self.hover, Some(SettingsHit::WpeRefresh));
-                fill_rounded_rect(
-                    pixmap,
-                    ref_rect.x,
-                    ref_rect.y,
-                    ref_rect.w,
-                    ref_rect.h,
-                    8.0 * ps,
-                    if ref_hov {
-                        theme::surface_hover()
-                    } else {
-                        theme::surface()
-                    },
-                );
-                stroke_rounded_rect(
-                    pixmap,
-                    ref_rect.x,
-                    ref_rect.y,
-                    ref_rect.w,
-                    ref_rect.h,
-                    8.0 * ps,
-                    1.0 * ps,
-                    theme::border_subtle(),
-                );
-                text.draw_centered(
-                    pixmap,
-                    ref_lbl,
-                    ref_rect.x + ref_rect.w * 0.5,
-                    ref_rect.y + ref_rect.h * 0.5 + 3.9 * ps,
-                    11.5 * ps,
-                    theme::text(),
-                    false,
-                );
-                self.hit_regions.push((ref_rect, SettingsHit::WpeRefresh));
-
-                let stop_lbl = tr("Стоп", "Stop");
-                let stop_w = text.measure(stop_lbl, 11.5 * ps, false) + 20.0 * ps;
-                rx -= stop_w + 8.0 * ps;
-                let stop_rect = RectF {
-                    x: rx,
-                    y: bar_y + 3.0 * ps,
-                    w: stop_w,
-                    h: bar_h - 6.0 * ps,
-                };
-                let stop_hov = matches!(self.hover, Some(SettingsHit::WpeStop));
-                fill_rounded_rect(
-                    pixmap,
-                    stop_rect.x,
-                    stop_rect.y,
-                    stop_rect.w,
-                    stop_rect.h,
-                    8.0 * ps,
-                    if stop_hov {
-                        theme::danger()
-                    } else {
-                        theme::surface()
-                    },
-                );
-                stroke_rounded_rect(
-                    pixmap,
-                    stop_rect.x,
-                    stop_rect.y,
-                    stop_rect.w,
-                    stop_rect.h,
-                    8.0 * ps,
-                    1.0 * ps,
-                    theme::border_subtle(),
-                );
-                text.draw_centered(
-                    pixmap,
-                    stop_lbl,
-                    stop_rect.x + stop_rect.w * 0.5,
-                    stop_rect.y + stop_rect.h * 0.5 + 3.9 * ps,
-                    11.5 * ps,
-                    if stop_hov {
-                        theme::danger_fg()
-                    } else {
-                        theme::text()
-                    },
-                    false,
-                );
-                self.hit_regions.push((stop_rect, SettingsHit::WpeStop));
-
-                let silent_on = config.wallpaper_engine.silent;
-                let mute_lbl = tr("Без звука", "Mute");
-                let mute_w = text.measure(mute_lbl, 11.5 * ps, silent_on) + 20.0 * ps;
-                rx -= mute_w + 8.0 * ps;
-                let mute_rect = RectF {
-                    x: rx,
-                    y: bar_y + 3.0 * ps,
-                    w: mute_w,
-                    h: bar_h - 6.0 * ps,
-                };
-                let mute_hov = matches!(self.hover, Some(SettingsHit::WpeToggleSilent));
-                fill_rounded_rect(
-                    pixmap,
-                    mute_rect.x,
-                    mute_rect.y,
-                    mute_rect.w,
-                    mute_rect.h,
-                    8.0 * ps,
-                    if silent_on {
-                        theme::accent_soft()
-                    } else if mute_hov {
-                        theme::surface_hover()
-                    } else {
-                        theme::surface()
-                    },
-                );
-                stroke_rounded_rect(
-                    pixmap,
-                    mute_rect.x,
-                    mute_rect.y,
-                    mute_rect.w,
-                    mute_rect.h,
-                    8.0 * ps,
-                    1.0 * ps,
-                    if silent_on {
-                        theme::accent()
-                    } else {
-                        theme::border_subtle()
-                    },
-                );
-                text.draw_centered(
-                    pixmap,
-                    mute_lbl,
-                    mute_rect.x + mute_rect.w * 0.5,
-                    mute_rect.y + mute_rect.h * 0.5 + 3.9 * ps,
-                    11.5 * ps,
-                    if silent_on {
-                        theme::accent()
-                    } else {
-                        theme::text_muted()
-                    },
-                    silent_on,
-                );
-                self.hit_regions
-                    .push((mute_rect, SettingsHit::WpeToggleSilent));
-
-                let status_str =
-                    if config.wallpaper_engine.enabled && !config.wallpaper_engine.bg.is_empty() {
-                        format!(
-                            "{}: {}",
-                            tr("Активно", "Active"),
-                            config.wallpaper_engine.bg
-                        )
-                    } else {
-                        format!(
-                            "{}: {}",
-                            tr("Подписки", "Workshop items"),
-                            self.wpe_items.len()
-                        )
-                    };
-                let st_max = (rx - (px + pad_x) - 10.0 * ps).max(40.0);
-                let st_disp = text.ellipsize(&status_str, st_max, 12.0 * ps, false);
-                text.draw(
-                    pixmap,
-                    &st_disp,
-                    px + pad_x + 2.0 * ps,
-                    bar_y + bar_h * 0.5 + 4.0 * ps,
-                    12.0 * ps,
-                    theme::text_muted(),
-                    false,
-                );
-
-                let mut grid_top = bar_y + bar_h + 10.0 * ps;
-                if !self.wpe_installed {
-                    let banner_h = 34.0 * ps;
-                    fill_rounded_rect(
-                        pixmap,
-                        px + pad_x,
-                        grid_top,
-                        list_w,
-                        banner_h,
-                        9.0 * ps,
-                        theme::surface(),
-                    );
-                    stroke_rounded_rect(
-                        pixmap,
-                        px + pad_x,
-                        grid_top,
-                        list_w,
-                        banner_h,
-                        9.0 * ps,
-                        1.0 * ps,
-                        theme::border(),
-                    );
-                    let msg = tr(
-                        "Установите linux-wallpaperengine (paru -S linux-wallpaperengine-git)",
-                        "Install linux-wallpaperengine (paru -S linux-wallpaperengine-git)",
-                    );
-                    let msg_disp = text.ellipsize(msg, list_w - 24.0 * ps, 11.5 * ps, false);
-                    text.draw(
-                        pixmap,
-                        &msg_disp,
-                        px + pad_x + 12.0 * ps,
-                        grid_top + banner_h * 0.5 + 3.9 * ps,
-                        11.5 * ps,
-                        theme::text_muted(),
-                        false,
-                    );
-                    grid_top += banner_h + 10.0 * ps;
-                }
-
-                let grid_h = (py + ph - footer_h - grid_top).max(60.0 * ps);
-                if self.wpe_items.is_empty() {
-                    self.max_scroll_y = 0.0;
-                    self.scroll_y = 0.0;
-                    let empty_msg = tr(
-                        "Подписки Wallpaper Engine не найдены (Steam Workshop 431960)",
-                        "No Wallpaper Engine subscriptions found (Steam Workshop 431960)",
-                    );
-                    text.draw_centered(
-                        pixmap,
-                        empty_msg,
-                        px + pw * 0.5,
-                        grid_top + grid_h * 0.45,
-                        12.5 * ps,
-                        theme::text_muted(),
-                        false,
-                    );
-                } else {
-                    let cols = 3usize;
-                    let gap = 10.0 * ps;
-                    let rows = self.wpe_items.len().div_ceil(cols);
-                    let pre_cw = (list_w - gap * (cols - 1) as f32) / cols as f32;
-                    let pre_ch = (pre_cw * 0.58 + 28.0 * ps).round();
-                    total_h = rows as f32 * pre_ch + rows.saturating_sub(1) as f32 * gap;
-                    self.max_scroll_y = (total_h - grid_h).max(0.0);
-                    self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-
-                    let right_pad = if self.max_scroll_y > 1.0 {
-                        12.0 * ps
-                    } else {
-                        0.0
-                    };
-                    let eff_w = list_w - right_pad;
-                    let cw = (eff_w - gap * (cols - 1) as f32) / cols as f32;
-                    let thumb_h = (cw * 0.58).round();
-                    let ch = thumb_h + 28.0 * ps;
-                    let active_bg = &config.wallpaper_engine.bg;
-
-                    for i in 0..self.wpe_items.len() {
-                        let r = i / cols;
-                        let c = i % cols;
-                        let cx = px + pad_x + c as f32 * (cw + gap);
-                        let cy = grid_top + r as f32 * (ch + gap) - self.scroll_y;
-                        if cy + ch < grid_top || cy > grid_top + grid_h {
-                            continue;
-                        }
-                        let item_id = self.wpe_items[i].id.clone();
-                        let item_title = self.wpe_items[i].title.clone();
-                        let item_kind = self.wpe_items[i].kind.clone();
-                        let prev_path = self.wpe_items[i].preview_path.clone();
-
-                        if !self.wpe_thumbs.contains_key(&item_id) {
-                            let loaded = prev_path
-                                .as_deref()
-                                .and_then(|p| load_and_scale_image(p, 220, 140));
-                            self.wpe_thumbs.insert(item_id.clone(), loaded);
-                        }
-
-                        let card = RectF {
-                            x: cx,
-                            y: cy,
-                            w: cw,
-                            h: ch,
-                        };
-                        let is_active = config.wallpaper_engine.enabled && active_bg == &item_id;
-                        let is_hov =
-                            matches!(&self.hover, Some(SettingsHit::WpeSelect(h)) if h == &item_id);
-                        fill_rounded_rect(
-                            pixmap,
-                            card.x,
-                            card.y,
-                            card.w,
-                            card.h,
-                            10.0 * ps,
-                            if is_active {
-                                theme::accent_alpha(40)
-                            } else if is_hov {
-                                theme::surface_hover()
-                            } else {
-                                theme::surface()
-                            },
-                        );
-                        if let Some(Some(pm)) = self.wpe_thumbs.get(&item_id) {
-                            draw_pixmap_cover_rounded(
-                                pixmap,
-                                pm,
-                                card.x + 5.0 * ps,
-                                card.y + 5.0 * ps,
-                                card.w - 10.0 * ps,
-                                thumb_h - 5.0 * ps,
-                                7.0 * ps,
-                            );
-                        } else {
-                            fill_rounded_rect(
-                                pixmap,
-                                card.x + 5.0 * ps,
-                                card.y + 5.0 * ps,
-                                card.w - 10.0 * ps,
-                                thumb_h - 5.0 * ps,
-                                7.0 * ps,
-                                theme::card_bg(),
-                            );
-                        }
-                        let t_disp =
-                            text.ellipsize(&item_title, card.w - 56.0 * ps, 11.0 * ps, is_active);
-                        text.draw(
-                            pixmap,
-                            &t_disp,
-                            card.x + 8.0 * ps,
-                            card.y + thumb_h + 17.0 * ps,
-                            11.0 * ps,
-                            theme::text(),
-                            is_active,
-                        );
-                        let badge = match item_kind.as_str() {
-                            "video" => "Video",
-                            "web" => "Web",
-                            _ => "Scene",
-                        };
-                        let bw = text.measure(badge, 9.5 * ps, true) + 10.0 * ps;
-                        fill_rounded_rect(
-                            pixmap,
-                            card.x + card.w - bw - 6.0 * ps,
-                            card.y + thumb_h + 6.0 * ps,
-                            bw,
-                            16.0 * ps,
-                            8.0 * ps,
-                            theme::card_bg(),
-                        );
-                        text.draw_centered(
-                            pixmap,
-                            badge,
-                            card.x + card.w - bw * 0.5 - 6.0 * ps,
-                            card.y + thumb_h + 17.0 * ps,
-                            9.5 * ps,
-                            theme::text_muted(),
-                            true,
-                        );
-                        stroke_rounded_rect(
-                            pixmap,
-                            card.x,
-                            card.y,
-                            card.w,
-                            card.h,
-                            10.0 * ps,
-                            if is_active { 1.8 * ps } else { 1.0 * ps },
-                            if is_active {
-                                theme::accent()
-                            } else {
-                                theme::border_subtle()
-                            },
-                        );
-
-                        let cy0 = cy.max(grid_top);
-                        let cy1 = (cy + ch).min(grid_top + grid_h);
-                        if cy1 > cy0 {
-                            self.hit_regions.push((
-                                RectF {
-                                    x: card.x,
-                                    y: cy0,
-                                    w: card.w,
-                                    h: cy1 - cy0,
-                                },
-                                SettingsHit::WpeSelect(item_id),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Scrollbar
+        // Scrollbar inside right gutter
         if self.max_scroll_y > 1.0 {
-            let track_x = px + pw - pad_x - 5.0 * ps;
             let track_w = 5.0 * ps;
+            let track_x = list_x + list_w - track_w;
             let thumb_h = ((list_h / total_h.max(1.0)) * list_h).clamp(28.0 * ps, list_h * 0.8);
             let thumb_y = list_top + (self.scroll_y / self.max_scroll_y) * (list_h - thumb_h);
             fill_rounded_rect(
@@ -1149,7 +610,7 @@ impl SettingsState {
                 track_w,
                 list_h,
                 track_w * 0.5,
-                Color::from_rgba8(255, 255, 255, 20),
+                Color::from_rgba8(255, 255, 255, 18),
             );
             fill_rounded_rect(
                 pixmap,
@@ -1162,12 +623,11 @@ impl SettingsState {
             );
         }
 
-        // Footer buttons & status message
-        let foot_y = py + ph - footer_h;
+        // Footer
         let btn_h = 34.0 * ps;
         let btn_y = foot_y + (footer_h - btn_h) * 0.5;
         let reset_lbl = tr("Сбросить по умолчанию", "Reset to defaults");
-        let reset_w = text.measure(reset_lbl, 12.5 * ps, false) + 28.0 * ps;
+        let reset_w = text.measure(reset_lbl, 12.0 * ps, false) + 26.0 * ps;
         let reset_rect = RectF {
             x: px + pad_x,
             y: btn_y,
@@ -1202,8 +662,8 @@ impl SettingsState {
             pixmap,
             reset_lbl,
             reset_rect.x + reset_rect.w * 0.5,
-            reset_rect.y + reset_rect.h * 0.5 + 4.3 * ps,
-            12.5 * ps,
+            reset_rect.y + reset_rect.h * 0.5 + 4.1 * ps,
+            12.0 * ps,
             theme::text(),
             false,
         );
@@ -1211,7 +671,7 @@ impl SettingsState {
             .push((reset_rect, SettingsHit::ResetDefaults));
 
         let done_lbl = tr("Готово", "Done");
-        let done_w = (text.measure(done_lbl, 13.0 * ps, true) + 34.0 * ps).max(96.0 * ps);
+        let done_w = (text.measure(done_lbl, 12.5 * ps, true) + 34.0 * ps).max(98.0 * ps);
         let done_rect = RectF {
             x: px + pw - pad_x - done_w,
             y: btn_y,
@@ -1236,8 +696,8 @@ impl SettingsState {
             pixmap,
             done_lbl,
             done_rect.x + done_rect.w * 0.5,
-            done_rect.y + done_rect.h * 0.5 + 4.5 * ps,
-            13.0 * ps,
+            done_rect.y + done_rect.h * 0.5 + 4.3 * ps,
+            12.5 * ps,
             theme::accent_fg(),
             true,
         );
@@ -1261,6 +721,1647 @@ impl SettingsState {
                 false,
             );
         }
+
+        // Floating dropdown popup rendered LAST on top of everything!
+        if let Some((_kind, anchor)) = open_anchor {
+            self.render_dropdown_popup(pixmap, ps, py, ph, anchor, text, config);
+        }
+    }
+
+    fn measure_tab_height(&self, ps: f32, config: &Config) -> f32 {
+        let row_h = 46.0 * ps;
+        let gap = 7.0 * ps;
+        match self.tab {
+            SettingsTab::General => {
+                // Language + 8 toggles = 9 rows
+                let n = 1 + config.toggle_items().len();
+                n as f32 * row_h + n.saturating_sub(1) as f32 * gap + 6.0 * ps
+            }
+            SettingsTab::Shortcuts => {
+                let n = config.shortcuts.entries().len();
+                26.0 * ps + n as f32 * row_h + n.saturating_sub(1) as f32 * gap + 8.0 * ps
+            }
+            SettingsTab::Wallpapers => {
+                112.0 * ps + 10.0 * ps + 38.0 * ps + 10.0 * ps + row_h + 34.0 * ps
+            }
+            SettingsTab::Assistant => {
+                let fields = visible_ai_fields(&config.ai.provider);
+                let conn_fields_count = fields
+                    .iter()
+                    .filter(|f| **f != SettingsTextField::AiWakeWords)
+                    .count();
+                // Provider dropdown + visible connection text fields + hint
+                let mut h =
+                    row_h + gap + conn_fields_count as f32 * (row_h + gap) + 20.0 * ps + gap;
+                // 6 toggles + wake words + 3-btn bar
+                h += 6.0 * (row_h + gap) + row_h + 12.0 * ps + 36.0 * ps + 8.0 * ps;
+                h
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_general_tab(
+        &mut self,
+        pm: &mut Pixmap,
+        ps: f32,
+        eff_w: f32,
+        list_x: f32,
+        list_top: f32,
+        list_h: f32,
+        mut y: f32,
+        text: &mut TextRenderer,
+        config: &Config,
+    ) {
+        let row_h = 46.0 * ps;
+        let gap = 7.0 * ps;
+        let toggles = config.toggle_items();
+        let find_toggle = |id: &str| {
+            toggles
+                .iter()
+                .find(|(eid, _, _)| *eid == id)
+                .map(|(_, lbl, on)| (*lbl, *on))
+        };
+
+        self.draw_language_row(pm, ps, eff_w, list_x, list_top, list_h, y, text, config);
+        y += row_h + gap;
+
+        for (idx, id) in [
+            "follow_system_theme",
+            "floating_mode",
+            "window_titlebar",
+            "opaque_windows",
+            "focus_on_activate",
+            "dock_enabled",
+            "dock_autohide",
+            "show_notifications",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Some((lbl, on)) = find_toggle(id) {
+                let r = RectF {
+                    x: 0.0,
+                    y,
+                    w: eff_w,
+                    h: row_h,
+                };
+                let hit = SettingsHit::Toggle((*id).to_string());
+                let hov = self.hover.as_ref() == Some(&hit);
+                let sel = self.selected_idx == idx + 1;
+                draw_toggle_card(pm, ps, r, lbl, on, hov, sel, text);
+                push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, r, hit);
+                y += row_h + gap;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_language_row(
+        &mut self,
+        pm: &mut Pixmap,
+        ps: f32,
+        eff_w: f32,
+        list_x: f32,
+        list_top: f32,
+        list_h: f32,
+        y: f32,
+        text: &mut TextRenderer,
+        config: &Config,
+    ) {
+        let row_h = 46.0 * ps;
+        let r = RectF {
+            x: 0.0,
+            y,
+            w: eff_w,
+            h: row_h,
+        };
+        let is_sel = self.selected_idx == 0;
+        fill_rounded_rect(pm, r.x, r.y, r.w, r.h, 11.0 * ps, theme::surface());
+        stroke_rounded_rect(
+            pm,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            11.0 * ps,
+            if is_sel { 1.5 * ps } else { 1.0 * ps },
+            if is_sel {
+                theme::accent()
+            } else {
+                theme::border_subtle()
+            },
+        );
+        let norm_lang = match config.language.trim().to_ascii_lowercase().as_str() {
+            "ru" | "rus" | "russian" => "ru",
+            "en" | "eng" | "english" => "en",
+            _ => "auto",
+        };
+        let langs = [("auto", tr("Авто", "Auto")), ("en", "EN"), ("ru", "RU")];
+        let seg_fs = 11.5 * ps;
+        let seg_h = 24.0 * ps;
+        let seg_pad = 3.0 * ps;
+        let seg_ws: Vec<f32> = langs
+            .iter()
+            .map(|(_, lbl)| (text.measure(lbl, seg_fs, true) + 18.0 * ps).max(42.0 * ps))
+            .collect();
+        let pill_w = seg_ws.iter().sum::<f32>() + seg_pad * 2.0;
+        let pill_h = seg_h + seg_pad * 2.0;
+        let pill_x = r.x + r.w - pill_w - 10.0 * ps;
+        let pill_y = r.y + (r.h - pill_h) * 0.5;
+        let lbl_disp = text.ellipsize(
+            tr("Язык интерфейса", "Interface language"),
+            (pill_x - r.x - 24.0 * ps).max(60.0),
+            13.0 * ps,
+            false,
+        );
+        text.draw(
+            pm,
+            &lbl_disp,
+            r.x + 14.0 * ps,
+            r.y + r.h * 0.5 + 4.6 * ps,
+            13.0 * ps,
+            theme::text(),
+            false,
+        );
+        fill_rounded_rect(
+            pm,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            pill_h * 0.5,
+            theme::card_bg(),
+        );
+        stroke_rounded_rect(
+            pm,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            pill_h * 0.5,
+            1.0 * ps,
+            theme::border(),
+        );
+        let mut sx = pill_x + seg_pad;
+        for ((code, lbl), sw_i) in langs.iter().zip(seg_ws.iter()) {
+            let srect = RectF {
+                x: sx,
+                y: pill_y + seg_pad,
+                w: *sw_i,
+                h: seg_h,
+            };
+            let active = norm_lang == *code;
+            let hov = matches!(&self.hover, Some(SettingsHit::Language(h)) if h == code);
+            if active || hov {
+                fill_rounded_rect(
+                    pm,
+                    srect.x,
+                    srect.y,
+                    srect.w,
+                    srect.h,
+                    seg_h * 0.5,
+                    if active {
+                        theme::accent()
+                    } else {
+                        theme::surface_hover()
+                    },
+                );
+            }
+            text.draw_centered(
+                pm,
+                lbl,
+                srect.x + srect.w * 0.5,
+                srect.y + srect.h * 0.5 + 3.9 * ps,
+                seg_fs,
+                if active {
+                    theme::accent_fg()
+                } else {
+                    theme::text()
+                },
+                active,
+            );
+            push_clipped_hit(
+                &mut self.hit_regions,
+                list_x,
+                list_top,
+                list_h,
+                srect,
+                SettingsHit::Language((*code).to_string()),
+            );
+            sx += *sw_i;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_shortcuts_tab(
+        &mut self,
+        pm: &mut Pixmap,
+        ps: f32,
+        eff_w: f32,
+        list_x: f32,
+        list_top: f32,
+        list_h: f32,
+        mut y: f32,
+        text: &mut TextRenderer,
+        config: &Config,
+    ) {
+        let row_h = 46.0 * ps;
+        let gap = 7.0 * ps;
+        text.draw(
+            pm,
+            tr(
+                "Нажмите на строку, чтобы переназначить сочетание (Esc — отмена)",
+                "Click a row to rebind its shortcut (Esc to cancel)",
+            ),
+            2.0 * ps,
+            y + 15.0 * ps,
+            11.5 * ps,
+            theme::text_muted(),
+            false,
+        );
+        y += 26.0 * ps;
+
+        for (i, (id, label, binding)) in config.shortcuts.entries().iter().enumerate() {
+            let r = RectF {
+                x: 0.0,
+                y,
+                w: eff_w,
+                h: row_h,
+            };
+            let is_rec = self.recording_id.as_deref() == Some(*id);
+            let is_sel = i == self.selected_idx;
+            let hit = SettingsHit::ShortcutRow((*id).to_string());
+            let is_hov = self.hover.as_ref() == Some(&hit);
+
+            fill_rounded_rect(
+                pm,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                11.0 * ps,
+                if is_rec {
+                    theme::accent_alpha(44)
+                } else if is_hov {
+                    theme::surface_hover()
+                } else {
+                    theme::surface()
+                },
+            );
+            stroke_rounded_rect(
+                pm,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                11.0 * ps,
+                if is_rec || is_sel { 1.5 * ps } else { 1.0 * ps },
+                if is_rec || is_sel {
+                    theme::accent()
+                } else {
+                    theme::border_subtle()
+                },
+            );
+
+            let key_label = if is_rec {
+                tr("Нажмите клавиши…", "Press keys…").to_string()
+            } else {
+                (*binding).to_string()
+            };
+            let key_fs = 11.5 * ps;
+            let pill_w =
+                (text.measure(&key_label, key_fs, true) + 24.0 * ps).clamp(98.0 * ps, eff_w * 0.48);
+            let pill_h = 28.0 * ps;
+            let pill_x = r.x + r.w - pill_w - 10.0 * ps;
+            let pill_y = r.y + (r.h - pill_h) * 0.5;
+            let lbl_disp = text.ellipsize(
+                label,
+                (pill_x - r.x - 24.0 * ps).max(60.0),
+                13.0 * ps,
+                false,
+            );
+            text.draw(
+                pm,
+                &lbl_disp,
+                r.x + 14.0 * ps,
+                r.y + r.h * 0.5 + 4.6 * ps,
+                13.0 * ps,
+                theme::text(),
+                false,
+            );
+            fill_rounded_rect(
+                pm,
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                8.0 * ps,
+                if is_rec {
+                    theme::accent()
+                } else {
+                    theme::card_bg()
+                },
+            );
+            stroke_rounded_rect(
+                pm,
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                8.0 * ps,
+                1.0 * ps,
+                if is_rec {
+                    theme::accent()
+                } else {
+                    theme::border()
+                },
+            );
+            let key_disp = text.ellipsize(&key_label, pill_w - 14.0 * ps, key_fs, true);
+            text.draw_centered(
+                pm,
+                &key_disp,
+                pill_x + pill_w * 0.5,
+                pill_y + pill_h * 0.5 + 4.0 * ps,
+                key_fs,
+                if is_rec {
+                    theme::accent_fg()
+                } else {
+                    theme::text()
+                },
+                true,
+            );
+            push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, r, hit);
+            y += row_h + gap;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_wallpapers_tab(
+        &mut self,
+        pm: &mut Pixmap,
+        ps: f32,
+        eff_w: f32,
+        list_x: f32,
+        list_top: f32,
+        list_h: f32,
+        mut y: f32,
+        text: &mut TextRenderer,
+        config: &Config,
+    ) {
+        let row_h = 46.0 * ps;
+
+        // Status card showing live values read straight from Steam WE config.json
+        let card_h = 112.0 * ps;
+        let card = RectF {
+            x: 0.0,
+            y,
+            w: eff_w,
+            h: card_h,
+        };
+        fill_rounded_rect(
+            pm,
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            12.0 * ps,
+            theme::surface(),
+        );
+        stroke_rounded_rect(
+            pm,
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            12.0 * ps,
+            1.0 * ps,
+            theme::border_subtle(),
+        );
+
+        let dot_col = if self.wpe_steam_ui_available {
+            Color::from_rgba8(64, 212, 134, 255)
+        } else {
+            theme::text_muted()
+        };
+        draw_circle(
+            pm,
+            card.x + 18.0 * ps,
+            card.y + 20.0 * ps,
+            4.5 * ps,
+            dot_col,
+        );
+        let st_title = if self.wpe_steam_ui_available {
+            tr(
+                "Steam Wallpaper Engine найден",
+                "Steam Wallpaper Engine detected",
+            )
+        } else {
+            tr(
+                "Steam Wallpaper Engine не установлен",
+                "Steam Wallpaper Engine not found",
+            )
+        };
+        text.draw(
+            pm,
+            st_title,
+            card.x + 30.0 * ps,
+            card.y + 24.5 * ps,
+            13.0 * ps,
+            theme::text(),
+            true,
+        );
+
+        let cli_badge = if self.wpe_engine_cli_available {
+            tr("linux-wallpaperengine: OK", "linux-wallpaperengine: OK")
+        } else {
+            tr(
+                "linux-wallpaperengine не установлен",
+                "linux-wallpaperengine missing",
+            )
+        };
+        let bw = text.measure(cli_badge, 10.5 * ps, false) + 14.0 * ps;
+        fill_rounded_rect(
+            pm,
+            card.x + card.w - bw - 12.0 * ps,
+            card.y + 10.0 * ps,
+            bw,
+            20.0 * ps,
+            10.0 * ps,
+            theme::card_bg(),
+        );
+        text.draw_centered(
+            pm,
+            cli_badge,
+            card.x + card.w - bw * 0.5 - 12.0 * ps,
+            card.y + 23.5 * ps,
+            10.5 * ps,
+            theme::text_muted(),
+            false,
+        );
+
+        let we = self.wpe_steam_state.as_ref();
+        let active_bg = we
+            .and_then(|s| s.selected_bg.as_deref())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (config.wallpaper_engine.enabled && !config.wallpaper_engine.bg.is_empty())
+                    .then_some(config.wallpaper_engine.bg.as_str())
+            })
+            .unwrap_or("—");
+        let fps = we
+            .and_then(|s| s.fps)
+            .unwrap_or(config.wallpaper_engine.fps);
+        let scaling = we
+            .and_then(|s| s.scaling.as_deref())
+            .unwrap_or(&config.wallpaper_engine.scaling);
+        let silent = we
+            .and_then(|s| s.silent)
+            .unwrap_or(config.wallpaper_engine.silent);
+        let volume = we
+            .and_then(|s| s.volume)
+            .unwrap_or(config.wallpaper_engine.volume);
+        let pause_fs = we
+            .and_then(|s| s.pause_on_fullscreen)
+            .unwrap_or(config.wallpaper_engine.pause_on_fullscreen);
+        let mon_cnt = we
+            .map(|s| s.monitors.len())
+            .filter(|n| *n > 0)
+            .unwrap_or(config.wallpaper_engine.monitors.len());
+
+        let audio_val = if silent || volume == 0 {
+            tr("Без звука", "Muted").to_string()
+        } else {
+            format!("{volume}%")
+        };
+        let pause_val = if pause_fs {
+            tr("Пауза", "Pause")
+        } else {
+            tr("Не останавливать", "Keep running")
+        };
+        let cells = [
+            (
+                tr("Активные обои", "Active wallpaper"),
+                active_bg.to_string(),
+            ),
+            (
+                tr("FPS / Масштаб", "FPS / Scaling"),
+                format!("{fps} FPS · {scaling}"),
+            ),
+            (tr("Звук", "Audio"), audio_val),
+            (
+                tr("Полноэкранный / Мониторов", "Fullscreen / Monitors"),
+                if mon_cnt > 0 {
+                    format!("{pause_val} · {mon_cnt}")
+                } else {
+                    pause_val.to_string()
+                },
+            ),
+        ];
+        let col_w = (card.w - 28.0 * ps) / 2.0;
+        let cell_h = 30.0 * ps;
+        for (i, (k, v)) in cells.iter().enumerate() {
+            let cx = card.x + 14.0 * ps + (i % 2) as f32 * col_w;
+            let cy = card.y + 42.0 * ps + (i / 2) as f32 * (cell_h + 4.0 * ps);
+            text.draw(
+                pm,
+                k,
+                cx,
+                cy + 11.0 * ps,
+                10.5 * ps,
+                theme::text_muted(),
+                false,
+            );
+            let vdisp = text.ellipsize(v, col_w - 14.0 * ps, 12.0 * ps, true);
+            text.draw(
+                pm,
+                &vdisp,
+                cx,
+                cy + 25.5 * ps,
+                12.0 * ps,
+                theme::text(),
+                true,
+            );
+        }
+        y += card_h + 10.0 * ps;
+
+        // 3 equal action buttons
+        let btn_h = 38.0 * ps;
+        let bgap = 8.0 * ps;
+        let bw3 = (eff_w - bgap * 2.0) / 3.0;
+        let btns = [
+            (
+                tr("Открыть Wallpaper Engine", "Open Wallpaper Engine"),
+                SettingsHit::WpeLaunchSteamUi,
+                true,
+                false,
+            ),
+            (
+                tr("Синхронизировать", "Sync now"),
+                SettingsHit::WpeSyncNow,
+                false,
+                false,
+            ),
+            (
+                tr("Остановить фон", "Stop background"),
+                SettingsHit::WpeStop,
+                false,
+                true,
+            ),
+        ];
+        for (i, (lbl, hit, is_accent, danger_hov)) in btns.into_iter().enumerate() {
+            let br = RectF {
+                x: i as f32 * (bw3 + bgap),
+                y,
+                w: bw3,
+                h: btn_h,
+            };
+            let hov = self.hover.as_ref() == Some(&hit);
+            draw_action_button(pm, ps, br, lbl, is_accent, danger_hov, hov, text);
+            push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, br, hit);
+        }
+        y += btn_h + 12.0 * ps;
+
+        // Toggle: Auto-sync with Wallpaper Engine config.json
+        let r_sync = RectF {
+            x: 0.0,
+            y,
+            w: eff_w,
+            h: row_h,
+        };
+        let hov_sync = matches!(self.hover, Some(SettingsHit::WpeToggleSteamSync));
+        draw_toggle_card(
+            pm,
+            ps,
+            r_sync,
+            tr(
+                "Автосинхронизация с настройками Wallpaper Engine",
+                "Auto-sync with Wallpaper Engine settings",
+            ),
+            config.wallpaper_engine.sync_steam_ui,
+            hov_sync,
+            false,
+            text,
+        );
+        push_clipped_hit(
+            &mut self.hit_regions,
+            list_x,
+            list_top,
+            list_h,
+            r_sync,
+            SettingsHit::WpeToggleSteamSync,
+        );
+        y += row_h + 12.0 * ps;
+
+        let note = if self.wpe_engine_cli_available {
+            tr(
+                "Рендеринг через linux-wallpaperengine. Обои, FPS, громкость, масштаб и сцены настраиваются в Steam Wallpaper Engine.",
+                "Rendered via linux-wallpaperengine. Wallpapers, FPS, audio, scaling, and scene properties are read from Steam Wallpaper Engine.",
+            )
+        } else {
+            tr(
+                "Установите linux-wallpaperengine командой: strawhat wallpaper install-engine",
+                "Install linux-wallpaperengine via: strawhat wallpaper install-engine",
+            )
+        };
+        let ndisp = text.ellipsize(note, eff_w - 8.0 * ps, 11.2 * ps, false);
+        text.draw(
+            pm,
+            &ndisp,
+            4.0 * ps,
+            y + 14.0 * ps,
+            11.2 * ps,
+            theme::text_muted(),
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_assistant_tab(
+        &mut self,
+        pm: &mut Pixmap,
+        ps: f32,
+        eff_w: f32,
+        list_x: f32,
+        list_top: f32,
+        list_h: f32,
+        mut y: f32,
+        text: &mut TextRenderer,
+        config: &Config,
+    ) -> Option<(SettingsDropdown, RectF)> {
+        let row_h = 46.0 * ps;
+        let gap = 7.0 * ps;
+        let mut open_anchor = None;
+
+        // Provider dropdown
+        let r_prov = RectF {
+            x: 0.0,
+            y,
+            w: eff_w,
+            h: row_h,
+        };
+        let prov_open = self.open_dropdown == Some(SettingsDropdown::AiProvider);
+        let prov_hov = matches!(self.hover, Some(SettingsHit::AiProviderDropdown));
+        let prov_trig = draw_dropdown_row(
+            pm,
+            ps,
+            r_prov,
+            tr("Провайдер", "Provider"),
+            provider_label(&config.ai.provider),
+            prov_open,
+            prov_hov,
+            text,
+        );
+        push_clipped_hit(
+            &mut self.hit_regions,
+            list_x,
+            list_top,
+            list_h,
+            prov_trig,
+            SettingsHit::AiProviderDropdown,
+        );
+        if prov_open {
+            open_anchor = Some((
+                SettingsDropdown::AiProvider,
+                RectF {
+                    x: list_x + prov_trig.x,
+                    y: list_top + prov_trig.y,
+                    w: prov_trig.w,
+                    h: prov_trig.h,
+                },
+            ));
+        }
+        y += row_h + gap;
+
+        let fields = visible_ai_fields(&config.ai.provider);
+        let env_has_key = config.ai.api_key.trim().is_empty()
+            && !crate::ai::providers::resolve_api_key(&config.ai).is_empty();
+        let wake_joined = config.ai.wake_words.join(", ");
+
+        for field in fields.iter().copied() {
+            if field == SettingsTextField::AiWakeWords {
+                continue;
+            }
+            let r = RectF {
+                x: 0.0,
+                y,
+                w: eff_w,
+                h: row_h,
+            };
+            let focused = self.focused_field == Some(field);
+            let hov = self.hover.as_ref() == Some(&SettingsHit::AiTextField(field));
+            match field {
+                SettingsTextField::AiModel => {
+                    let input_r = draw_text_field_row(
+                        pm,
+                        ps,
+                        r,
+                        tr("Модель", "Model"),
+                        &config.ai.model,
+                        provider_default_model(&config.ai.provider),
+                        focused,
+                        hov,
+                        self.field_all_selected && focused,
+                        self.caret_visible,
+                        false,
+                        None,
+                        text,
+                    );
+                    push_clipped_hit(
+                        &mut self.hit_regions,
+                        list_x,
+                        list_top,
+                        list_h,
+                        input_r,
+                        SettingsHit::AiTextField(field),
+                    );
+                }
+                SettingsTextField::AiBaseUrl => {
+                    let ph = match config.ai.provider.as_str() {
+                        "openai-compat" => "https://openrouter.ai/api/v1",
+                        "ollama" => "http://127.0.0.1:11434",
+                        "anthropic" => "https://api.anthropic.com",
+                        "gemini" => "https://generativelanguage.googleapis.com",
+                        _ => "https://api.openai.com/v1",
+                    };
+                    let input_r = draw_text_field_row(
+                        pm,
+                        ps,
+                        r,
+                        tr("Адрес API (Base URL)", "Base URL"),
+                        &config.ai.base_url,
+                        ph,
+                        focused,
+                        hov,
+                        self.field_all_selected && focused,
+                        self.caret_visible,
+                        false,
+                        None,
+                        text,
+                    );
+                    push_clipped_hit(
+                        &mut self.hit_regions,
+                        list_x,
+                        list_top,
+                        list_h,
+                        input_r,
+                        SettingsHit::AiTextField(field),
+                    );
+                }
+                SettingsTextField::AiApiKey => {
+                    let masked = if self.api_key_visible {
+                        config.ai.api_key.clone()
+                    } else {
+                        "•".repeat(config.ai.api_key.chars().count().min(48))
+                    };
+                    let ph = if env_has_key {
+                        tr("Ключ из env-переменной", "Key loaded from env")
+                    } else {
+                        "sk-…"
+                    };
+                    let vis_lbl = if self.api_key_visible {
+                        tr("Скрыть", "Hide")
+                    } else {
+                        tr("Показать", "Show")
+                    };
+                    let vis_w = text.measure(vis_lbl, 10.5 * ps, false) + 16.0 * ps;
+                    let eye_r = RectF {
+                        x: r.x + r.w - vis_w - 10.0 * ps,
+                        y: r.y + (r.h - 26.0 * ps) * 0.5,
+                        w: vis_w,
+                        h: 26.0 * ps,
+                    };
+                    let input_row = RectF {
+                        x: r.x,
+                        y: r.y,
+                        w: r.w,
+                        h: r.h,
+                    };
+                    let input_r = draw_text_field_row(
+                        pm,
+                        ps,
+                        input_row,
+                        tr("API-ключ", "API Key"),
+                        &masked,
+                        ph,
+                        focused,
+                        hov,
+                        self.field_all_selected && focused,
+                        self.caret_visible,
+                        env_has_key,
+                        Some(vis_w + 6.0 * ps),
+                        text,
+                    );
+                    let eye_hov = matches!(self.hover, Some(SettingsHit::AiToggleApiKeyVisibility));
+                    fill_rounded_rect(
+                        pm,
+                        eye_r.x,
+                        eye_r.y,
+                        eye_r.w,
+                        eye_r.h,
+                        7.0 * ps,
+                        if eye_hov {
+                            theme::surface_hover()
+                        } else {
+                            theme::card_bg()
+                        },
+                    );
+                    stroke_rounded_rect(
+                        pm,
+                        eye_r.x,
+                        eye_r.y,
+                        eye_r.w,
+                        eye_r.h,
+                        7.0 * ps,
+                        1.0 * ps,
+                        theme::border(),
+                    );
+                    text.draw_centered(
+                        pm,
+                        vis_lbl,
+                        eye_r.x + eye_r.w * 0.5,
+                        eye_r.y + eye_r.h * 0.5 + 3.6 * ps,
+                        10.5 * ps,
+                        theme::text(),
+                        false,
+                    );
+                    push_clipped_hit(
+                        &mut self.hit_regions,
+                        list_x,
+                        list_top,
+                        list_h,
+                        input_r,
+                        SettingsHit::AiTextField(field),
+                    );
+                    push_clipped_hit(
+                        &mut self.hit_regions,
+                        list_x,
+                        list_top,
+                        list_h,
+                        eye_r,
+                        SettingsHit::AiToggleApiKeyVisibility,
+                    );
+                }
+                SettingsTextField::AiCustomCli => {
+                    let input_r = draw_text_field_row(
+                        pm,
+                        ps,
+                        r,
+                        tr("CLI-команда", "CLI command"),
+                        &config.ai.custom_cli_cmd,
+                        "my-agent --json",
+                        focused,
+                        hov,
+                        self.field_all_selected && focused,
+                        self.caret_visible,
+                        false,
+                        None,
+                        text,
+                    );
+                    push_clipped_hit(
+                        &mut self.hit_regions,
+                        list_x,
+                        list_top,
+                        list_h,
+                        input_r,
+                        SettingsHit::AiTextField(field),
+                    );
+                }
+                SettingsTextField::AiWakeWords => {}
+            }
+            y += row_h + gap;
+        }
+
+        let edit_hint = tr(
+            "Кликните по полю для ввода · Ctrl+V — вставить · Enter — сохранить",
+            "Click a field to type · Ctrl+V to paste · Enter to save",
+        );
+        text.draw(
+            pm,
+            edit_hint,
+            4.0 * ps,
+            y + 12.0 * ps,
+            10.8 * ps,
+            theme::text_muted(),
+            false,
+        );
+        y += 20.0 * ps + gap;
+
+        for (id, lbl, on) in [
+            (
+                "computer_use_enabled",
+                tr(
+                    "Управление мышью и клавиатурой (Computer Use)",
+                    "Virtual mouse & keyboard (Computer Use)",
+                ),
+                config.ai.computer_use_enabled,
+            ),
+            (
+                "restore_cursor",
+                tr(
+                    "Возвращать мой курсор после действий ИИ",
+                    "Restore my cursor after AI actions",
+                ),
+                config.ai.restore_cursor,
+            ),
+            (
+                "hud_text_enabled",
+                tr(
+                    "Показывать ответы текстом на экране (HUD)",
+                    "Show AI responses as on-screen HUD text",
+                ),
+                config.ai.hud_text_enabled,
+            ),
+            (
+                "allow_shell_tool",
+                tr(
+                    "Разрешить ИИ выполнять shell-команды",
+                    "Allow AI shell command execution",
+                ),
+                config.ai.allow_shell_tool,
+            ),
+            (
+                "voice_enabled",
+                tr(
+                    "Голосовой режим (микрофон + GigaAM v4)",
+                    "Voice listening (mic + GigaAM v4)",
+                ),
+                config.ai.voice_enabled,
+            ),
+            (
+                "wake_word_enabled",
+                tr(
+                    "Активация по ключевому слову (Wake Word)",
+                    "Wake word activation",
+                ),
+                config.ai.wake_word_enabled,
+            ),
+        ] {
+            let r = RectF {
+                x: 0.0,
+                y,
+                w: eff_w,
+                h: row_h,
+            };
+            let hit = SettingsHit::AiToggle(id.to_string());
+            let hov = self.hover.as_ref() == Some(&hit);
+            draw_toggle_card(pm, ps, r, lbl, on, hov, false, text);
+            push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, r, hit);
+            y += row_h + gap;
+        }
+
+        let r_wake = RectF {
+            x: 0.0,
+            y,
+            w: eff_w,
+            h: row_h,
+        };
+        let wake_focused = self.focused_field == Some(SettingsTextField::AiWakeWords);
+        let wake_hov =
+            self.hover.as_ref() == Some(&SettingsHit::AiTextField(SettingsTextField::AiWakeWords));
+        let wake_in = draw_text_field_row(
+            pm,
+            ps,
+            r_wake,
+            tr("Ключевые слова", "Wake words"),
+            &wake_joined,
+            "strawhat, ассистент",
+            wake_focused,
+            wake_hov,
+            self.field_all_selected && wake_focused,
+            self.caret_visible,
+            false,
+            None,
+            text,
+        );
+        push_clipped_hit(
+            &mut self.hit_regions,
+            list_x,
+            list_top,
+            list_h,
+            wake_in,
+            SettingsHit::AiTextField(SettingsTextField::AiWakeWords),
+        );
+        y += row_h + 12.0 * ps;
+
+        // 3 equal quick actions
+        let btn_h = 36.0 * ps;
+        let bgap = 8.0 * ps;
+        let bw3 = (eff_w - bgap * 2.0) / 3.0;
+        let giga_lbl = if crate::ai::voice::is_gigaam_installed() {
+            tr("GigaAM v4 готов", "GigaAM v4 Ready")
+        } else {
+            tr("Установить GigaAM v4", "Install GigaAM v4")
+        };
+        for (i, (lbl, hit, accent)) in [
+            (
+                tr("Открыть строку ИИ", "Open AI Prompt"),
+                SettingsHit::AiOpenPrompt,
+                true,
+            ),
+            (giga_lbl, SettingsHit::AiInstallGigaAm, false),
+            (
+                tr("Очистить экран", "Clear Screen"),
+                SettingsHit::AiClearScreen,
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let br = RectF {
+                x: i as f32 * (bw3 + bgap),
+                y,
+                w: bw3,
+                h: btn_h,
+            };
+            let hov = self.hover.as_ref() == Some(&hit);
+            draw_action_button(pm, ps, br, lbl, accent, false, hov, text);
+            push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, br, hit);
+        }
+
+        open_anchor
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dropdown_popup(
+        &mut self,
+        pixmap: &mut Pixmap,
+        ps: f32,
+        panel_y: f32,
+        panel_h: f32,
+        anchor: RectF,
+        text: &mut TextRenderer,
+        config: &Config,
+    ) {
+        let items: Vec<(String, String, bool)> = AI_PROVIDERS
+            .iter()
+            .map(|&(id, ru, en, _)| {
+                (
+                    id.to_string(),
+                    tr(ru, en).to_string(),
+                    config.ai.provider == id,
+                )
+            })
+            .collect();
+        let item_h = 31.0 * ps;
+        let pad = 5.0 * ps;
+        let popup_h = items.len() as f32 * item_h + pad * 2.0;
+        let popup_w = anchor.w.max(290.0 * ps);
+        let popup_x = (anchor.x + anchor.w - popup_w).max(16.0);
+        let below_space = (panel_y + panel_h - 14.0 * ps) - (anchor.y + anchor.h + 4.0 * ps);
+        let popup_y = if below_space >= popup_h || anchor.y - panel_y < popup_h {
+            anchor.y + anchor.h + 4.0 * ps
+        } else {
+            anchor.y - popup_h - 4.0 * ps
+        };
+
+        draw_shadow_rounded_rect(pixmap, popup_x, popup_y, popup_w, popup_h, 11.0 * ps, 4);
+        fill_rounded_rect(
+            pixmap,
+            popup_x,
+            popup_y,
+            popup_w,
+            popup_h,
+            11.0 * ps,
+            theme::dock_bg(),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            popup_x,
+            popup_y,
+            popup_w,
+            popup_h,
+            11.0 * ps,
+            1.2 * ps,
+            theme::border(),
+        );
+
+        for (i, (id, lbl, active)) in items.into_iter().enumerate() {
+            let ir = RectF {
+                x: popup_x + pad,
+                y: popup_y + pad + i as f32 * item_h,
+                w: popup_w - pad * 2.0,
+                h: item_h,
+            };
+            let hit = SettingsHit::AiSelectProvider(id);
+            let hov = self.hover.as_ref() == Some(&hit);
+            if hov || active {
+                fill_rounded_rect(
+                    pixmap,
+                    ir.x,
+                    ir.y,
+                    ir.w,
+                    ir.h,
+                    7.0 * ps,
+                    if hov {
+                        theme::accent_soft()
+                    } else {
+                        theme::surface()
+                    },
+                );
+            }
+            let disp = text.ellipsize(&lbl, ir.w - 34.0 * ps, 12.0 * ps, active);
+            text.draw(
+                pixmap,
+                &disp,
+                ir.x + 12.0 * ps,
+                ir.y + ir.h * 0.5 + 4.1 * ps,
+                12.0 * ps,
+                if active {
+                    theme::accent()
+                } else {
+                    theme::text()
+                },
+                active,
+            );
+            if active {
+                draw_check(
+                    pixmap,
+                    ir.x + ir.w - 16.0 * ps,
+                    ir.y + ir.h * 0.5,
+                    4.5 * ps,
+                    theme::accent(),
+                );
+            }
+            self.hit_regions.push((ir, hit));
+        }
+    }
+}
+
+fn push_clipped_hit(
+    hits: &mut Vec<(RectF, SettingsHit)>,
+    list_x: f32,
+    list_top: f32,
+    list_h: f32,
+    local: RectF,
+    hit: SettingsHit,
+) {
+    let sy0 = (list_top + local.y).max(list_top);
+    let sy1 = (list_top + local.y + local.h).min(list_top + list_h);
+    if sy1 - sy0 > 1.0 {
+        hits.push((
+            RectF {
+                x: list_x + local.x,
+                y: sy0,
+                w: local.w,
+                h: sy1 - sy0,
+            },
+            hit,
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_toggle_card(
+    pm: &mut Pixmap,
+    ps: f32,
+    r: RectF,
+    label: &str,
+    enabled: bool,
+    hovered: bool,
+    selected: bool,
+    text: &mut TextRenderer,
+) {
+    fill_rounded_rect(
+        pm,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        11.0 * ps,
+        if hovered {
+            theme::surface_hover()
+        } else {
+            theme::surface()
+        },
+    );
+    stroke_rounded_rect(
+        pm,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        11.0 * ps,
+        if selected { 1.5 * ps } else { 1.0 * ps },
+        if selected {
+            theme::accent()
+        } else {
+            theme::border_subtle()
+        },
+    );
+    let sw_w = 42.0 * ps;
+    let sw_h = 24.0 * ps;
+    let sw_x = r.x + r.w - sw_w - 12.0 * ps;
+    let sw_y = r.y + (r.h - sw_h) * 0.5;
+    let lbl_disp = text.ellipsize(label, (sw_x - r.x - 24.0 * ps).max(60.0), 13.0 * ps, false);
+    text.draw(
+        pm,
+        &lbl_disp,
+        r.x + 14.0 * ps,
+        r.y + r.h * 0.5 + 4.6 * ps,
+        13.0 * ps,
+        theme::text(),
+        false,
+    );
+    fill_rounded_rect(
+        pm,
+        sw_x,
+        sw_y,
+        sw_w,
+        sw_h,
+        sw_h * 0.5,
+        if enabled {
+            theme::accent()
+        } else {
+            theme::card_bg()
+        },
+    );
+    if !enabled {
+        stroke_rounded_rect(
+            pm,
+            sw_x,
+            sw_y,
+            sw_w,
+            sw_h,
+            sw_h * 0.5,
+            1.1 * ps,
+            theme::border(),
+        );
+    }
+    let kx = if enabled {
+        sw_x + sw_w - sw_h * 0.5
+    } else {
+        sw_x + sw_h * 0.5
+    };
+    draw_circle(
+        pm,
+        kx,
+        sw_y + sw_h * 0.5,
+        8.5 * ps,
+        if enabled {
+            theme::accent_fg()
+        } else {
+            theme::text_muted()
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_action_button(
+    pm: &mut Pixmap,
+    ps: f32,
+    r: RectF,
+    label: &str,
+    accent: bool,
+    danger_hov: bool,
+    hov: bool,
+    text: &mut TextRenderer,
+) {
+    let bg = if danger_hov && hov {
+        theme::danger()
+    } else if accent {
+        if hov {
+            theme::accent_alpha(225)
+        } else {
+            theme::accent()
+        }
+    } else if hov {
+        theme::surface_hover()
+    } else {
+        theme::surface()
+    };
+    fill_rounded_rect(pm, r.x, r.y, r.w, r.h, 9.0 * ps, bg);
+    if !accent || (danger_hov && hov) {
+        stroke_rounded_rect(
+            pm,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            9.0 * ps,
+            1.0 * ps,
+            if danger_hov && hov {
+                theme::danger()
+            } else {
+                theme::border()
+            },
+        );
+    }
+    let fg = if danger_hov && hov {
+        theme::danger_fg()
+    } else if accent {
+        theme::accent_fg()
+    } else {
+        theme::text()
+    };
+    let disp = text.ellipsize(label, r.w - 16.0 * ps, 11.8 * ps, accent);
+    text.draw_centered(
+        pm,
+        &disp,
+        r.x + r.w * 0.5,
+        r.y + r.h * 0.5 + 4.0 * ps,
+        11.8 * ps,
+        fg,
+        accent,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dropdown_row(
+    pm: &mut Pixmap,
+    ps: f32,
+    r: RectF,
+    label: &str,
+    selected_text: &str,
+    open: bool,
+    hovered: bool,
+    text: &mut TextRenderer,
+) -> RectF {
+    fill_rounded_rect(pm, r.x, r.y, r.w, r.h, 11.0 * ps, theme::surface());
+    stroke_rounded_rect(
+        pm,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        11.0 * ps,
+        1.0 * ps,
+        theme::border_subtle(),
+    );
+    let trig_w = (r.w * 0.56).clamp(220.0 * ps, 390.0 * ps);
+    let trig_h = 30.0 * ps;
+    let trig = RectF {
+        x: r.x + r.w - trig_w - 8.0 * ps,
+        y: r.y + (r.h - trig_h) * 0.5,
+        w: trig_w,
+        h: trig_h,
+    };
+    let ldisp = text.ellipsize(
+        label,
+        (trig.x - r.x - 22.0 * ps).max(60.0),
+        13.0 * ps,
+        false,
+    );
+    text.draw(
+        pm,
+        &ldisp,
+        r.x + 14.0 * ps,
+        r.y + r.h * 0.5 + 4.6 * ps,
+        13.0 * ps,
+        theme::text(),
+        false,
+    );
+    fill_rounded_rect(
+        pm,
+        trig.x,
+        trig.y,
+        trig.w,
+        trig.h,
+        8.0 * ps,
+        if hovered || open {
+            theme::surface_hover()
+        } else {
+            theme::card_bg()
+        },
+    );
+    stroke_rounded_rect(
+        pm,
+        trig.x,
+        trig.y,
+        trig.w,
+        trig.h,
+        8.0 * ps,
+        if open { 1.5 * ps } else { 1.0 * ps },
+        if open {
+            theme::accent()
+        } else {
+            theme::border()
+        },
+    );
+    let vdisp = text.ellipsize(selected_text, trig.w - 34.0 * ps, 12.0 * ps, false);
+    text.draw(
+        pm,
+        &vdisp,
+        trig.x + 12.0 * ps,
+        trig.y + trig.h * 0.5 + 4.1 * ps,
+        12.0 * ps,
+        theme::text(),
+        false,
+    );
+    draw_chevron(
+        pm,
+        trig.x + trig.w - 15.0 * ps,
+        trig.y + trig.h * 0.5,
+        4.0 * ps,
+        open,
+        if open {
+            theme::accent()
+        } else {
+            theme::text_muted()
+        },
+    );
+    trig
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_field_row(
+    pm: &mut Pixmap,
+    ps: f32,
+    r: RectF,
+    label: &str,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    hovered: bool,
+    all_selected: bool,
+    caret_visible: bool,
+    env_badge: bool,
+    right_reserve: Option<f32>,
+    text: &mut TextRenderer,
+) -> RectF {
+    fill_rounded_rect(pm, r.x, r.y, r.w, r.h, 11.0 * ps, theme::surface());
+    stroke_rounded_rect(
+        pm,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        11.0 * ps,
+        1.0 * ps,
+        theme::border_subtle(),
+    );
+    let res = right_reserve.unwrap_or(0.0);
+    let box_w = ((r.w * 0.56).clamp(220.0 * ps, 390.0 * ps) - res).max(120.0 * ps);
+    let box_h = 30.0 * ps;
+    let bx = r.x + r.w - res - box_w - 8.0 * ps;
+    let by = r.y + (r.h - box_h) * 0.5;
+    let box_r = RectF {
+        x: bx,
+        y: by,
+        w: box_w,
+        h: box_h,
+    };
+
+    let ldisp = text.ellipsize(label, (bx - r.x - 22.0 * ps).max(60.0), 13.0 * ps, false);
+    text.draw(
+        pm,
+        &ldisp,
+        r.x + 14.0 * ps,
+        r.y + r.h * 0.5 + 4.6 * ps,
+        13.0 * ps,
+        theme::text(),
+        false,
+    );
+
+    fill_rounded_rect(pm, bx, by, box_w, box_h, 8.0 * ps, theme::card_bg());
+    stroke_rounded_rect(
+        pm,
+        bx,
+        by,
+        box_w,
+        box_h,
+        8.0 * ps,
+        if focused { 1.5 * ps } else { 1.0 * ps },
+        if focused {
+            theme::accent()
+        } else if hovered {
+            theme::text_muted()
+        } else {
+            theme::border()
+        },
+    );
+
+    let inner_pad = 10.0 * ps;
+    let badge_w = if env_badge { 36.0 * ps } else { 0.0 };
+    let text_max = (box_w - inner_pad * 2.0 - badge_w - 4.0 * ps).max(40.0);
+    let showing_val = !value.is_empty();
+    let raw = if showing_val { value } else { placeholder };
+    let disp = tail_fit(text, raw, text_max, 11.8 * ps, focused && showing_val);
+    let tw = text.measure(&disp, 11.8 * ps, false);
+    if all_selected && showing_val {
+        fill_rounded_rect(
+            pm,
+            bx + inner_pad - 2.0 * ps,
+            by + 6.0 * ps,
+            (tw + 4.0 * ps).min(text_max + 4.0 * ps),
+            box_h - 12.0 * ps,
+            4.0 * ps,
+            theme::accent_alpha(90),
+        );
+    }
+    text.draw(
+        pm,
+        &disp,
+        bx + inner_pad,
+        by + box_h * 0.5 + 4.0 * ps,
+        11.8 * ps,
+        if showing_val {
+            theme::text()
+        } else {
+            theme::text_muted()
+        },
+        false,
+    );
+    if focused && caret_visible {
+        let cx = bx + inner_pad + if showing_val { tw } else { 0.0 } + 1.0 * ps;
+        fill_rect(
+            pm,
+            cx,
+            by + 7.0 * ps,
+            1.6 * ps,
+            box_h - 14.0 * ps,
+            theme::accent(),
+        );
+    }
+    if env_badge {
+        let ex = bx + box_w - 38.0 * ps;
+        let ey = by + 6.0 * ps;
+        fill_rounded_rect(
+            pm,
+            ex,
+            ey,
+            32.0 * ps,
+            18.0 * ps,
+            9.0 * ps,
+            Color::from_rgba8(64, 212, 134, 42),
+        );
+        text.draw_centered(
+            pm,
+            "env",
+            ex + 16.0 * ps,
+            ey + 12.5 * ps,
+            9.5 * ps,
+            Color::from_rgba8(64, 212, 134, 255),
+            true,
+        );
+    }
+    box_r
+}
+
+fn tail_fit(text: &mut TextRenderer, s: &str, max_w: f32, size: f32, prefer_tail: bool) -> String {
+    if !prefer_tail || text.measure(s, size, false) <= max_w {
+        return text.ellipsize(s, max_w, size, false);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    for start in 0..chars.len() {
+        let cand: String = std::iter::once('…')
+            .chain(chars[start..].iter().copied())
+            .collect();
+        if text.measure(&cand, size, false) <= max_w {
+            return cand;
+        }
+    }
+    "…".to_string()
+}
+
+fn draw_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, r);
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn draw_chevron(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, up: bool, color: Color) {
+    let mut pb = PathBuilder::new();
+    let dy = if up { -size * 0.55 } else { size * 0.55 };
+    pb.move_to(cx - size, cy - dy);
+    pb.line_to(cx, cy + dy);
+    pb.line_to(cx + size, cy - dy);
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: (size * 0.42).max(1.4),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pm.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_check(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - size, cy);
+    pb.line_to(cx - size * 0.2, cy + size * 0.72);
+    pb.line_to(cx + size, cy - size * 0.65);
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: (size * 0.36).max(1.5),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pm.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
     }
 }
 
@@ -1269,20 +2370,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_renders_general_shortcuts_and_wallpapers_tabs() {
+    fn settings_renders_all_tabs_dropdowns_and_ai_fields() {
         let mut st = SettingsState::new();
         st.anim_progress = 1.0;
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.ai.provider = "openai-compat".to_string();
+        cfg.ai.base_url = "https://openrouter.ai/api/v1".to_string();
         let mut pm = Pixmap::new(1280, 800).unwrap();
         let mut text = TextRenderer::new();
 
-        // General tab (default)
+        // General tab
         st.render(&mut pm, 1.0, &mut text, &cfg);
         assert!(st.panel_rect.is_some());
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::Tab(SettingsTab::Shortcuts))));
         assert!(st
             .hit_regions
             .iter()
@@ -1294,48 +2393,63 @@ mod tests {
         assert!(st
             .hit_regions
             .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::Toggle(id) if id == "opaque_windows")));
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::Toggle(id) if id == "focus_on_activate")));
-        assert!(st
-            .hit_regions
-            .iter()
             .any(|(_, h)| matches!(h, SettingsHit::Toggle(id) if id == "floating_mode")));
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::ResetDefaults)));
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::Done)));
 
-        // Switch to Shortcuts tab
+        // Shortcuts tab
         st.set_tab(SettingsTab::Shortcuts);
         st.render(&mut pm, 1.0, &mut text, &cfg);
         assert!(st
             .hit_regions
             .iter()
             .any(|(_, h)| matches!(h, SettingsHit::ShortcutRow(id) if id == "switcher_next")));
-
         st.start_recording("switcher_next".to_string());
         assert!(st.is_recording());
         assert!(st.cancel_recording());
-        assert!(!st.is_recording());
 
-        // Switch to Wallpapers tab
+        // Wallpapers tab (compatibility layer)
         st.wpe_loaded = true;
         st.set_tab(SettingsTab::Wallpapers);
         st.render(&mut pm, 1.0, &mut text, &cfg);
         assert!(st
             .hit_regions
             .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::WpeToggleSilent)));
+            .any(|(_, h)| matches!(h, SettingsHit::WpeLaunchSteamUi)));
         assert!(st
             .hit_regions
             .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::WpeRefresh)));
+            .any(|(_, h)| matches!(h, SettingsHit::WpeSyncNow)));
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::WpeToggleSteamSync)));
+
+        // AI tab + editable fields + floating dropdown
+        st.set_tab(SettingsTab::Assistant);
+        st.open_dropdown = Some(SettingsDropdown::AiProvider);
+        st.render(&mut pm, 1.0, &mut text, &cfg);
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::AiProviderDropdown)));
+        assert!(st.hit_regions.iter().any(|(_, h)| matches!(
+            h,
+            SettingsHit::AiSelectProvider(id) if id == "openai-compat"
+        )));
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::AiTextField(SettingsTextField::AiBaseUrl))));
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::AiTextField(SettingsTextField::AiModel))));
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::AiTextField(SettingsTextField::AiApiKey))));
+        assert!(st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::AiToggleApiKeyVisibility)));
     }
 }

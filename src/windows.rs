@@ -73,10 +73,6 @@ impl WindowManagerState {
         self.snap_gap
     }
 
-    pub fn is_maximized(&self, window_id: &str) -> bool {
-        self.snap_state.get(window_id).copied() == Some(SnapState::Maximized)
-    }
-
     pub fn origin_workspace(&self, window_id: &str) -> Option<&str> {
         self.minimized_origin_ws.get(window_id).map(String::as_str)
     }
@@ -107,39 +103,6 @@ impl WindowManagerState {
         Ok(zone.label().to_string())
     }
 
-    pub fn tear_off_if_snapped(
-        &mut self,
-        backend: &dyn CompositorBackend,
-        win: &WindowInfo,
-        cursor_x: i32,
-        cursor_y: i32,
-    ) -> Option<WindowGeom> {
-        let cur = self
-            .snap_state
-            .get(&win.id)
-            .copied()
-            .unwrap_or(SnapState::Normal);
-        if cur == SnapState::Normal {
-            return None;
-        }
-        let wa = work_area_for_window(backend, win);
-        let restored = self
-            .saved_geom
-            .remove(&win.id)
-            .unwrap_or_else(|| centered_default_geom(wa));
-        let new_x = (cursor_x - restored.w / 2).clamp(wa.0, (wa.0 + wa.2 - restored.w).max(wa.0));
-        let new_y = cursor_y.max(wa.1);
-        let g = WindowGeom {
-            x: new_x,
-            y: new_y,
-            w: restored.w,
-            h: restored.h,
-        };
-        let _ = apply_floating_geom(backend, &win.id, g);
-        self.snap_state.insert(win.id.clone(), SnapState::Normal);
-        Some(g)
-    }
-
     pub fn minimize_window_by_id(
         &mut self,
         backend: &dyn CompositorBackend,
@@ -150,14 +113,25 @@ impl WindowManagerState {
             backend.hide_special_minimized();
             return Ok("already-minimized".to_string());
         }
+        if win.as_ref().map(|w| w.fullscreen).unwrap_or(false) {
+            let _ = backend.clear_window_fullscreen(id);
+        }
         let origin = win
             .as_ref()
             .filter(|w| !w.workspace_id.is_empty() && !w.minimized)
             .map(|w| w.workspace_id.clone())
             .unwrap_or_else(|| "1".to_string());
-        self.minimized_origin_ws.insert(id.to_string(), origin);
+        self.minimized_origin_ws
+            .insert(id.to_string(), origin.clone());
         backend.move_window_to_workspace(id, "special:minimized", true)?;
         backend.hide_special_minimized();
+        if let Some(next) = backend
+            .windows()
+            .into_iter()
+            .find(|w| !w.minimized && w.id != id && w.workspace_id == origin)
+        {
+            let _ = backend.focus_window(&next.id);
+        }
         Ok("minimized".to_string())
     }
 
@@ -196,6 +170,10 @@ impl WindowManagerState {
                 let win = backend
                     .active_window()
                     .ok_or("no active window to restore/minimize")?;
+                if win.fullscreen {
+                    let _ = backend.clear_window_fullscreen(&win.id);
+                    return Ok("restored".to_string());
+                }
                 let wa = work_area_for_window(backend, &win);
                 let top_inset = backend.titlebar_inset_for_window(&win);
                 let cur = self

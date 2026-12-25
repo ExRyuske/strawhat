@@ -21,9 +21,12 @@ pub enum KeyAction {
     DeleteWord,
     ClearLine,
     SelectAll,
+    Paste,
     Undo,
     Tab,
     ShiftTab,
+    Grave,
+    ShiftGrave,
     Left,
     Right,
     Up,
@@ -240,6 +243,15 @@ impl KeyboardState {
             return Some(KeyAction::CloseSelected);
         }
 
+        // Layout-independent same-app switcher (Super+~ / Alt+~ / Ё)
+        if evdev_code == 41 && (logo || alt) && !ctrl {
+            return Some(if shift {
+                KeyAction::ShiftGrave
+            } else {
+                KeyAction::Grave
+            });
+        }
+
         // Layout-independent global screenshot hotkeys (Super+Shift+S / Super+Shift+T)
         if logo && shift && !ctrl {
             if evdev_code == 31 {
@@ -250,10 +262,11 @@ impl KeyboardState {
             }
         }
 
-        // Layout-independent Ctrl+A/Z/U/W/C shortcuts (work identically in EN & RU layouts)
+        // Layout-independent Ctrl+A/V/Z/U/W/C shortcuts (work identically in EN & RU layouts)
         if ctrl && !logo {
             match evdev_code {
                 30 => return Some(KeyAction::SelectAll),
+                47 => return Some(KeyAction::Paste),
                 44 => return Some(KeyAction::Undo),
                 22 => return Some(KeyAction::ClearLine),
                 17 => return Some(KeyAction::DeleteWord),

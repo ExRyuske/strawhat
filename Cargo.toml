@@ -1,6 +1,6 @@
 [package]
 name = "strawhat"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2021"
 description = "Universal pure-Rust Wayland desktop UX daemon (Overview, App Grid, Dock, Floating WM, Zoom, Screenshot & PP-OCRv5)"
 repository = "https://github.com/ExRyuske/strawhat"
@@ -16,6 +16,7 @@ path = "src/main.rs"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 tiny-skia = "0.12.0"
 fontdue = "0.9.5"
 kbvm = "0.2.0"

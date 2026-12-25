@@ -175,10 +175,6 @@ impl CompositorBackend for SwayBackend {
         "sway"
     }
 
-    fn has_native_titlebars(&self) -> bool {
-        true
-    }
-
     fn monitors(&self) -> Vec<MonitorInfo> {
         let Ok(raw) = self.ipc_call(MSG_GET_OUTPUTS, "") else {
             return Vec::new();

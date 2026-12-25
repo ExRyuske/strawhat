@@ -1,6 +1,6 @@
 # strawhat
 
-Universal lightweight Rust Wayland desktop UX daemon and CLI for Wayland compositors supporting standard protocols.
+Universal lightweight pure-Rust Wayland desktop shell daemon and CLI — evolving from a multi-compositor UX layer into the core shell of a custom Linux desktop environment.
 
 [Русский](README.ru.md)
 
@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 [install.sh](install.sh) automatically:
 1. Installs the binary to `~/.local/bin/strawhat` (reuses a fresh local build or adjacent binary, otherwise downloads `strawhat-linux-<arch>.tar.gz` with SHA-256 verification; pass `--from-source` to force `cargo build --release`).
 2. Downloads multilingual **PP-OCRv5** neural OCR models (`eslav`, `latin`, `cjk`) to `~/.local/share/strawhat/ocr/`.
-3. On **Hyprland** in `floating` mode, compiles the patched **hyprbars** plugin to `~/.local/lib/strawhat/hyprbars.so` (vector Cairo window icons, exact `%WIN%` targeting, and `DragController` live Aero Snap preview hooks) and disables `suppress-maximize-events` in `windowrules.lua` (with backup).
+3. On **Hyprland** in `floating` mode, compiles the patched **hyprbars** plugin to `~/.local/lib/strawhat/hyprbars.so` (vector Cairo `− □ ×` buttons, exact `%WIN%` targeting, `DragController` live Aero Snap preview, fullscreen drag/resize protection, stuck-click release fix, floating-over-fullscreen bar input fix for Citrix/wfica, smart cursor-relative placement for undocked/child floating panels like OBS, and focus refresh on fullscreen/floating transitions) and disables `suppress-maximize-events` in `windowrules.lua` (with backup).
 4. Runs `strawhat setup --apply`, reloads the compositor, and restarts the daemon.
 
 Options: `--mode floating|tiling`, `--compositor NAME`, `--ocr-all` (adds `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Override the GitHub repo via `STRAWHAT_REPO` (default: `ExRyuske/strawhat`).
@@ -28,85 +28,72 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 
 ## Architecture
 
-- **Minimal runtime dependencies**: static musl release binaries have no dependency on GTK, Qt, `libwayland-client`, `libxkbcommon`, GPU drivers, or `libonnxruntime`.
-- **Consistent UI everywhere**: vector interface rendered with `tiny-skia` + `fontdue` and bundled `DejaVuSans` / `DejaVuSans-Bold` fonts (Latin + Cyrillic), automatically following system theme and accent colors (`GTK4`/`GTK3` CSS including Noctalia/Matugen/Pywal `@import`s, KDE `kdeglobals`, and GNOME `gsettings`; disable with `"follow_system_theme": false`).
-- **Zero idle overhead**: when overlays are closed and the dock is auto-hidden, the event loop sleeps indefinitely in `poll()`. Neural OCR runs in a short-lived `strawhat ocr-worker` subprocess so models never stay resident in daemon RAM.
-- **Standard Wayland protocols**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1` (fallback: `zwlr_screencopy_manager_v1`), `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_manager_v1`, `ext_data_control_v1` (fallback: `zwlr_data_control_v1` and `wl-copy`), `ext_workspace_manager_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
+- **Minimal runtime dependencies**: pure-Rust core without GTK, Qt, `libwayland-client`, `libxkbcommon`, GPU drivers, or `libonnxruntime`.
+- **Consistent UI everywhere**: vector interface rendered with `tiny-skia` + `fontdue` and bundled `DejaVuSans` / `DejaVuSans-Bold` fonts (Latin + Cyrillic, **EN / RU / Auto** i18n), automatically following system theme and accent colors (`GTK4`/`GTK3` CSS including Noctalia/Matugen/Pywal `@import`s, KDE `kdeglobals`, and GNOME `gsettings`).
+- **Zero idle overhead**: when overlays and the AI HUD are closed and the dock is auto-hidden, overlay surfaces are destroyed and the event loop sleeps indefinitely in `poll()` (reactive `eventfd` wakeup for AI/voice). Heavy models (`PP-OCRv5`, `GigaAM v4`) and video wallpapers run in isolated worker processes so daemon RAM stays lean.
+- **Standard Wayland protocols**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1` (fallback: `zwlr_screencopy_manager_v1`), `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_manager_v1`, `ext_data_control_v1` (fallback: `zwlr_data_control_v1` and `wl-copy`), `ext_workspace_manager_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `zwlr_virtual_pointer_manager_v1`, `zwp_virtual_keyboard_manager_v1`.
 
 ## Features
 
 1. **GNOME-style Overview, App Grid, Search & Dock (`SUPER`)**
-   - Single-tap `SUPER`: horizontal carousel of all workspaces with live window previews, top thumbnail strip, and drag-and-drop windows across workspaces. Selecting any window closes the overlay and brings it to focus on top of other windows.
-   - Double-tap `SUPER` (or click the 9-dot dock button): installed `.desktop` App Grid with SVG/PNG icons and right-click pin/unpin.
-   - `SUPER + Tab` / `SUPER + Shift + Tab`: Windows-style floating visual window switcher (hold `SUPER`, tap `Tab`, release `SUPER` to raise and focus the selected window).
-   - Typing anywhere in Overview or App Grid searches open windows and installed apps simultaneously (Latin & Cyrillic).
-   - Shared macOS/GNOME-style bottom Dock with pinned apps, running/focus/minimized indicators, **drag-and-drop reordering** (dragging an unpinned app into the pinned zone pins it there), and right-click context menu. On the desktop it **auto-hides** (`dock_autohide: true`, `exclusive_zone = 0`), reveals smoothly when moving the pointer to the bottom edge, hides while dragging windows, and is destroyed in fullscreen so direct scanout/VRR stay unobstructed.
-   - Right-click any app tile to pin/unpin or hide it into the GNOME-style **`Скрытые`** folder; `Ctrl+A` selects all search text in both Latin and Cyrillic layouts.
-   - Adapts automatically to monitor integer/fractional scale (`wp_fractional_scale_v1` / optional `ui_scale` override) and renders smoothly at ultrawide resolutions like 3440×1440 via card-local clipping masks, cached backdrops/screenshot layers, reusable scratch buffers, and vsync-paced frame commits.
-2. **Windows-style Floating Window Management (default `--mode floating`)**
-   - New windows open floating with edge/window snapping, border resize, and click-to-focus (`follow_mouse = 2`).
-   - On **Hyprland** (with `hyprbars.so`), pixel-aligned Cairo `− □ ×` buttons are embedded natively inside non-CSD windows, tinted from the system theme; CSD apps like Brave/Chromium/Electron/Firefox/GTK are skipped automatically via `appID`, `suggestsNoBorder`, and `/proc/<pid>/maps`.
-   - `SUPER + LMB / RMB` moves and resizes windows natively; dragging any floating window toward an edge or corner shows a live translucent Aero Snap preview across all 8 zones.
-   - `SUPER + Left / Right` (snap half), `SUPER + Up` (maximize/restore), `SUPER + Down` (restore or minimize). Switch back to tiling with `strawhat setup --mode tiling --apply`.
-3. **Smooth Cursor Zoom (`SUPER + Scroll`)**
-   - Uses native `cursor:zoom_factor` on Hyprland (both Lua IPC and legacy `keyword`) with `zoom_detached_camera = false` for smooth proportional panning; `SUPER + Wheel Up` zooms in, `SUPER + Wheel Down` zooms out, and `SUPER + Middle Click` resets zoom to `1.0`. Includes a proportional Wayland magnifier fallback on Sway/Niri.
-4. **Draggable Icon-only Screenshot Toolbar (`SUPER + Shift + S`)**
-   - Captures any screen state including Overview and fullscreen windows, saves PNG to `$XDG_PICTURES_DIR/Screenshots`, and copies `image/png` to clipboard.
-   - Toolbar drags by the left 6-dot handle and provides region, OCR, pen, arrow, rectangle, highlighter, 5 colors, undo (`Ctrl+Z`), and clear actions.
-5. **Multilingual Neural OCR (`SUPER + Shift + T`)**
-   - Runs **PP-OCRv5** via pure-Rust `pure-onnx-ocr` (`tract-onnx`) inside `strawhat ocr-worker`, supporting Cyrillic (`eslav`), Latin (English + 32 European languages), CJK, and optionally Korean (`--ocr-all`), with automatic `tesseract` fallback.
+   - `SUPER` tap cycle: **1st tap** -> multi-workspace Overview with live window previews & drag-and-drop across workspaces; **2nd tap** -> full installed `.desktop` App Grid with 2D arrow navigation (`←/→/↑/↓/PageUp/PageDown/Home/End`); **3rd tap** -> back to desktop.
+   - Clicking the 9-dot dock button opens App Grid directly, and clicking it again returns straight to desktop.
+   - Right-click any app tile to pin/unpin or hide it into the **`Скрытые` / Hidden** folder; clicking empty space closes only the open folder first.
+   - Typing anywhere in Overview or App Grid searches open windows and installed apps simultaneously (Latin & Cyrillic, `Ctrl+A` layout-independent).
+   - Shared bottom Dock with drag-and-drop reordering, auto-hide (`exclusive_zone = 0`), hide on window drag, and destruction in fullscreen for unobstructed VRR / direct scanout.
+2. **Window Switchers (`ALT + Tab` & `SUPER + ~`)**
+   - `ALT + Tab` / `ALT + Shift + Tab`: Windows-style visual switcher with tight spacing and per-card close button (`×`).
+   - `SUPER + ~` / `SUPER + Shift + ~` (bound via physical `code:49`, works on both EN `~` and RU `Ё`): cycles windows belonging only to the currently active application, showing count badge (`App (1/3)`).
+3. **Stable Floating & Windowed Management (`--mode floating`)**
+   - New non-empty-class windows open floating (`match: class = "^.+$"`), preserving `fix-xwayland-drags`.
+   - Windowed/tiling mode cleanly restores `follow_mouse = 1`, `float_switch_override_focus = 1`, and `mouse_refocus = true` so switching modes never breaks window clicks.
+   - Protocol-native CSD/SSD detection: **`− □ ×` buttons are shown via `xdg-decoration-unstable-v1` (Wayland) and `_MOTIF_WM_HINTS` (XWayland)** with no hardcoded app list (optional manual overrides in `csd_skip_classes`).
+   - Fullscreen drag/resize protection (`SUPER + LMB/RMB` ignored on fullscreen windows) and automatic fullscreen clearing when minimizing so apps like Citrix/wfica and OpenCode stay responsive.
+   - Smart cursor-relative placement for child/undocked floating panels (e.g., OBS detached docks) instead of snapping far away to screen center.
+   - `SUPER + Left / Right / Up / Down` Aero Snap, maximize/restore, minimize; live Aero Snap preview on drag.
+4. **Wallpaper Engine Compatibility Bridge (`linux-wallpaperengine`)**
+   - All Wallpaper Engine rendering (`Scene`, `Video`, `Web`, `Image`) runs exclusively via **`linux-wallpaperengine`** (install with `strawhat wallpaper install-engine`), passing `--assets-dir`, `--fps`, `--volume`/`--silent`, `--scaling`, `--no-fullscreen-pause`, `--set-property`, and per-monitor `--screen-root`.
+   - **Steam Wallpaper Engine `config.json` bridge**: detects Steam libraries, parses `config.json` with Proton path translation (`Z:\`, `C:\`), reads `project.json` metadata, launches the official Steam Wallpaper Engine UI (`strawhat wallpaper ui`), and optionally live-syncs changes (`sync_steam_ui`).
+5. **SkyDive-Style AI Assistant (Computer Use, Screen Drawing & GigaAM v4 Voice)**
+   - **Zero-lag click-through overlay** (`strawhat-ai-overlay`, empty `wl_region`, `KeyboardInteractivity::None`) destroyed completely when idle.
+   - **Screen vision & virtual input**: captures the desktop as scaled JPEG, drives a dedicated Wayland virtual pointer/keyboard (`zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`, with Unicode/Cyrillic clipboard paste support) and **restores your real cursor position** after actions (`restore_cursor: true`).
+   - **On-screen annotations & HUD text**: draws highlight boxes, underlines, arrows, circles, freehand strokes, floating text notes, a distinct AI cursor with click ripple, and a glass response HUD card (no TTS required).
+   - **Voice & wake word**: isolated **GigaAM v4** (`v4_ctc.int8.onnx` via `onnx-asr[cpu]`) worker with adaptive RMS VAD and fuzzy Russian/English wake word matching (`strawhat`, `страухат`, `ассистент`, `эй ассистент`), or `whisper-api`.
+   - **Multi-provider backend**: `openai`, `openai-compat` (OpenRouter/DeepSeek/vLLM/LiteLLM), `anthropic`, `gemini`, `ollama`, plus subscription CLIs (`codex-cli`, `claude-cli`, `gemini-cli`, `custom-cli`).
+6. **Settings UI (4 Tabs) & i18n (`Auto | EN | RU`)**
+   - `strawhat settings [general|shortcuts|wallpapers|ai]` opens the clipped 4-tab overlay: **General** (language + live toggles), **Shortcuts** (interactive key rebinding), **Wallpapers** (Steam Wallpaper Engine compatibility status, auto-sync, launch UI via `linux-wallpaperengine`), and **AI Assistant** (provider dropdown, editable `Model`, `Base URL`, masked `API Key` with show/hide & `Ctrl+V` paste, custom CLI, wake words, toggles, GigaAM v4 installer).
+7. **Smooth Cursor Zoom (`SUPER + Scroll`)**
+   - Instant Lua-native zoom on Hyprland with `zoom_detached_camera = true`; `SUPER + Middle Click` resets to `1.0`.
+8. **Screenshot & Multilingual Neural OCR (`SUPER + Shift + S` / `SUPER + Shift + T`)**
+   - Draggable icon-only annotation toolbar (`Select`, `OCR`, `Pen`, `Arrow`, `Rect`, `Highlighter`, 5 colors, undo, clear) saving PNG to `$XDG_PICTURES_DIR/Screenshots` and clipboard.
+   - Pure-Rust **PP-OCRv5** neural OCR (`eslav`, `latin`, `cjk`, optional `korean`) in a short-lived `strawhat ocr-worker` subprocess.
 
 ## CLI
 
 ```text
-strawhat daemon                          Start background daemon
-strawhat super                           Handle SUPER tap (1x Overview, 2x App Grid)
-strawhat overview                        Open multi-workspace overview + search
-strawhat overview-ws <index>             Open overview focused on workspace index
-strawhat apps                            Open installed applications grid
-strawhat switcher [next|prev] [--hold]   Switch windows (Windows-style SUPER+Tab)
-strawhat search <query>                  Open search overlay with query
-strawhat close                           Close active overlay
-strawhat window <action>                 maximize|restore-or-minimize|minimize-active|minimize-id <addr>|maximize-id <addr>|close-id <addr>|snap-left|snap-right|snap-zone <zone>|snap-at-cursor|center|cycle|close
-strawhat drag-update <x> <y>             Update live Aero Snap preview zone
-strawhat drag-end                        Finish drag and apply pending snap
-strawhat zoom <in|out|reset>             Zoom toward cursor (native or fallback)
-strawhat screenshot [region|ocr|full]    Capture/draw/OCR -> clipboard + folder
-strawhat ocr-full                        Run multilingual OCR on full screen
-strawhat ocr-install [default|all|...]   Download PP-OCRv5 neural OCR models
-strawhat status                          Show daemon status & active protocols
+strawhat daemon                                      Start background daemon (0% idle CPU)
+strawhat super                                       SUPER tap cycle (Overview -> App Grid -> close)
+strawhat overview / overview-ws <index> / apps       Open workspace overview or app grid
+strawhat settings                                    Open 4-tab Settings overlay
+strawhat switcher [next|prev] [--hold] [--same-app]  Switch windows (Alt+Tab or SUPER+~)
+strawhat app-switcher [next|prev] [--hold]           Switch windows of the active app
+strawhat search <query> / close                      Search or close active overlay
+strawhat window <action>                             maximize|restore-or-minimize|minimize-active|minimize-id|maximize-id|close-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
+strawhat zoom <in|out|reset>                         Zoom toward cursor (native or fallback)
+strawhat screenshot [region|ocr|full]                Capture/draw/OCR -> clipboard + folder
+strawhat ocr-full / ocr-install [default|all|...]    Full-screen OCR / install PP-OCRv5 models
+strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine via linux-wallpaperengine
+strawhat ai <toggle|ask|stop|clear|listen|annotate|status>  Control SkyDive-style AI assistant
+strawhat voice <install|status|transcribe <wav>>     Install/run GigaAM v4 voice recognition
 strawhat setup [--apply] [--compositor] [--mode floating|tiling]
-strawhat quit                            Stop running daemon
-strawhat -V, --version                   Print version
+strawhat status / quit / -V, --version
 ```
 
 Supported `--compositor` targets: `auto`, `hyprland-lua`, `hyprland-conf`, `sway`, `niri`, `kde`, `gnome`.
 
-## Configuration
+## Configuration (`~/.config/strawhat/config.json`)
 
-Optional `~/.config/strawhat/config.json`:
-
-```json
-{
-  "double_tap_ms": 450,
-  "animation_ms": 170,
-  "zoom_step": 1.18,
-  "zoom_max": 6.0,
-  "screenshot_dir": null,
-  "show_notifications": true,
-  "window_mode": "floating",
-  "wallpaper_path": null,
-  "snap_gap": 4,
-  "window_titlebar": true,
-  "ocr_langs": "auto",
-  "dock_enabled": true,
-  "dock_autohide": true,
-  "pinned_apps": [],
-  "hidden_apps": [],
-  "ui_scale": null,
-  "follow_system_theme": true
-}
-```
+Includes `language` (`auto`/`en`/`ru`), `window_mode`, `window_titlebar`, `csd_skip_classes`, `opaque_windows`, `focus_on_activate`, `dock_enabled`, `dock_autohide`, `pinned_apps`, `hidden_apps`, `follow_system_theme`, `wallpaper_engine` (`enabled`, `bg`, `fps`, `volume`, `silent`, `scaling`, `pause_on_fullscreen`, `sync_steam_ui`, `properties`, `monitors`, `extra_args`), `ai` (`provider`, `model`, `base_url`, `api_key`, `custom_cli_cmd`, `computer_use_enabled`, `restore_cursor`, `allow_shell_tool`, `max_steps`, `hud_text_enabled`, `voice_enabled`, `wake_word_enabled`, `wake_words`, `stt_backend`), and `shortcuts` (including `app_switcher_next`, `app_switcher_prev`, `ai_assistant`).
 
 ## Development
 
@@ -114,7 +101,7 @@ Optional `~/.config/strawhat/config.json`:
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo build --release
+cargo build --release --locked
 ```
 
 ## License

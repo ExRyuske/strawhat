@@ -213,12 +213,8 @@ impl HyprlandBackend {
     }
 }
 
-impl CompositorBackend for HyprlandBackend {
-    fn name(&self) -> &'static str {
-        "hyprland"
-    }
-
-    fn has_native_titlebars(&self) -> bool {
+impl HyprlandBackend {
+    fn has_hyprbars_loaded(&self) -> bool {
         if let Ok(raw) = self.hypr_cmd("j/plugins") {
             if raw.to_ascii_lowercase().contains("hyprbars") {
                 return true;
@@ -231,9 +227,15 @@ impl CompositorBackend for HyprlandBackend {
         }
         false
     }
+}
 
-    fn titlebar_inset_for_window(&self, win: &WindowInfo) -> i32 {
-        if !self.has_native_titlebars() || crate::ui::titlebar::window_has_csd_uncached(win) {
+impl CompositorBackend for HyprlandBackend {
+    fn name(&self) -> &'static str {
+        "hyprland"
+    }
+
+    fn titlebar_inset_for_window(&self, _win: &WindowInfo) -> i32 {
+        if !self.has_hyprbars_loaded() {
             return 0;
         }
         if let Ok(raw) = self.hypr_cmd("j/getoption plugin:hyprbars:bar_height") {
@@ -504,6 +506,19 @@ impl CompositorBackend for HyprlandBackend {
                 "hl.dispatch(hl.dsp.window.bring_to_top())",
                 "dispatch bringactivetotop",
             );
+        }
+        res
+    }
+
+    fn clear_window_fullscreen(&self, id: &str) -> Result<(), String> {
+        let esc = escape_lua_single(id);
+        let lua = format!(
+            "hl.dispatch(hl.dsp.focus({{ window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.fullscreen_state({{ internal = 0, client = 0 }}))"
+        );
+        let legacy = format!("dispatch focuswindow address:{id}");
+        let res = self.exec_lua_or_legacy(&lua, &legacy);
+        if self.lua_mode.get() == Some(false) {
+            let _ = self.hypr_cmd("dispatch fullscreenstate 0 0");
         }
         res
     }

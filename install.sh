@@ -399,7 +399,7 @@ PY
   if [[ "$ok" -eq 1 ]]; then
     # Patch hyprbars: (1) expand %WIN% & fix right-aligned button hitbox in barDeco.cpp,
     # (2) stream universal DragController motion/end events to strawhat daemon in main.cpp.
-    python3 - "${tmp_dir}/hyprbars/barDeco.cpp" "${tmp_dir}/hyprbars/main.cpp" "$BIN_DEST" <<'PY' || true
+    python3 - "${tmp_dir}/hyprbars/barDeco.cpp" "${tmp_dir}/hyprbars/main.cpp" "$BIN_DEST" <<'PY'
 import sys, re
 
 deco_path, main_path, bin_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -528,10 +528,124 @@ pos_repl = """        CBox pos;
 
 if cfg_col_anchor in deco and hov_anchor in deco and icon_anchor in deco and pos_anchor in deco:
     deco = deco.replace(cfg_col_anchor, cfg_col_repl, 1).replace(hov_anchor, hov_repl, 1).replace(icon_anchor, icon_repl, 1).replace(pos_anchor, pos_repl, 1)
-    open(deco_path, "w", encoding="utf-8").write(deco)
     print("    Патч векторных Cairo-иконок кнопок hyprbars применён.")
 else:
     print("    [!] Якоря Cairo-иконок barDeco.cpp не совпали; патч иконок пропущен.")
+    sys.exit(1)
+
+# --- 1c. barDeco.cpp: fix stuck clicks on focus-loss/minimize, fullscreen-underneath bars & config reload ---
+fs_inc_anchor = '#include "barDeco.hpp"'
+if fs_inc_anchor in deco and "FullscreenController.hpp" not in deco:
+    deco = deco.replace(
+        fs_inc_anchor,
+        fs_inc_anchor + '\n#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>',
+        1,
+    )
+
+mouse_btn_anchor = """void CHyprBar::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonEvent e) {
+    if (!inputIsValid())
+        return;
+
+    if (e.state != WL_POINTER_BUTTON_STATE_PRESSED) {
+        handleUpEvent(info);
+        return;
+    }
+
+    handleDownEvent(info, std::nullopt);
+}"""
+mouse_btn_repl = """void CHyprBar::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonEvent e) {
+    if (e.state != WL_POINTER_BUTTON_STATE_PRESSED) {
+        if (m_bCancelledDown || m_bDraggingThis || m_bDragPending) {
+            handleUpEvent(info);
+            return;
+        }
+        if (!inputIsValid())
+            return;
+        handleUpEvent(info);
+        return;
+    }
+
+    if (!inputIsValid())
+        return;
+
+    handleDownEvent(info, std::nullopt);
+}"""
+
+input_valid_anchor = """bool CHyprBar::inputIsValid() {
+    if (!g_pGlobalState->config.enabled->value() || m_hidden)
+        return false;
+
+    if (g_pSeatManager->m_seatGrab && !g_pSeatManager->m_seatGrab->accepts(m_pWindow->wlSurface()->resource()))
+        return false;
+
+    const auto MOUSE    = g_pInputManager->getMouseCoordsInternal();
+    auto       PMONITOR = Desktop::focusState()->monitor();
+
+    if (!PMONITOR)
+        return false;
+
+    Desktop::CViewHitTester hitTester{*Desktop::viewState()};
+
+    const auto              WINDOWATCURSOR = hitTester.windowAt(MOUSE, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING);
+
+    auto                    focusState = Desktop::focusState();
+    auto                    window     = focusState->window();
+
+    // The focused window's bar can sit under another window, and a press there
+    // belongs to that window.
+    if (WINDOWATCURSOR != m_pWindow && (m_pWindow != window || WINDOWATCURSOR))
+        return false;"""
+input_valid_repl = """bool CHyprBar::inputIsValid() {
+    if (!g_pGlobalState->config.enabled->value() || m_hidden)
+        return false;
+
+    auto selfWin = m_pWindow.lock();
+    if (!selfWin || Fullscreen::controller()->isFullscreen(selfWin))
+        return false;
+
+    if (g_pSeatManager->m_seatGrab && !g_pSeatManager->m_seatGrab->accepts(m_pWindow->wlSurface()->resource()))
+        return false;
+
+    const auto MOUSE    = g_pInputManager->getMouseCoordsInternal();
+    auto       PMONITOR = Desktop::focusState()->monitor();
+
+    if (!PMONITOR)
+        return false;
+
+    Desktop::CViewHitTester hitTester{*Desktop::viewState()};
+
+    const auto              WINDOWATCURSOR = hitTester.windowAt(MOUSE, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING);
+
+    auto                    focusState = Desktop::focusState();
+    auto                    window     = focusState->window();
+
+    const bool cursorOnBar = VECINRECT(cursorRelativeToBar(), 0, 0, assignedBoxGlobal().w, g_pGlobalState->config.barHeight->value());
+    const bool overFullscreen = selfWin->isFloating() && WINDOWATCURSOR && Fullscreen::controller()->isFullscreen(WINDOWATCURSOR) && (selfWin == window || cursorOnBar);
+
+    // Allow clicking buttons on a floating window sitting over a fullscreen window (e.g. Citrix).
+    if (!overFullscreen && WINDOWATCURSOR != m_pWindow && (m_pWindow != window || WINDOWATCURSOR))
+        return false;"""
+
+reload_anchor = "void CHyprBar::onConfigReloaded() {"
+reload_repl = """void CHyprBar::onConfigReloaded() {
+    if (!g_pGlobalState->config.enabled->value()) {
+        m_bCancelledDown = false;
+        m_bDraggingThis  = false;
+        m_bDragPending   = false;
+    }"""
+
+patched_input = False
+if mouse_btn_anchor in deco and input_valid_anchor in deco and reload_anchor in deco:
+    deco = deco.replace(mouse_btn_anchor, mouse_btn_repl, 1).replace(input_valid_anchor, input_valid_repl, 1).replace(reload_anchor, reload_repl, 1)
+    patched_input = True
+    print("    Патч исправления залипания кликов / fullscreen-underneath barDeco.cpp применён.")
+else:
+    print("    [!] Якоря inputIsValid/onMouseButton/onConfigReloaded в barDeco.cpp не совпали!")
+    sys.exit(1)
+
+if not patched_deco or not patched_input:
+    sys.exit(1)
+open(deco_path, "w", encoding="utf-8").write(deco)
 
 # --- 2. main.cpp: universal DragController live snap preview IPC + CSD auto-skip ---
 inc_anchor = '#include "globals.hpp"'
@@ -546,85 +660,146 @@ inc_repl = """#include "globals.hpp"
 #include <fstream>
 #include <cctype>
 #include <unordered_map>
+#include <unordered_set>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/supplementary/DragController.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
+#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/protocols/XDGDecoration.hpp>
+#include <hyprland/src/protocols/XDGShell.hpp>
+#include <hyprland/src/protocols/core/Compositor.hpp>
 #ifndef NO_XWAYLAND
 #include <hyprland/src/xwayland/XWayland.hpp>
 #endif
+
+static std::unordered_map<uintptr_t, CXDGDecoration*>     g_strawhatTlToDeco;
+static std::unordered_map<uintptr_t, uintptr_t>           g_strawhatResToTl;
+static std::unordered_map<uintptr_t, CHyprSignalListener> g_strawhatTlDestroyListeners;
+static std::unordered_set<uintptr_t>                      g_strawhatPreExistingWins;
+
+static CFunctionHook* g_strawhatXdgDecoCtorHook    = nullptr;
+static CFunctionHook* g_strawhatXdgDecoResDtorHook = nullptr;
+
+using origStrawhatXdgDecoCtor    = void (*)(CXDGDecoration*, void*, wl_resource*);
+using origStrawhatXdgDecoResDtor = void (*)(CZxdgToplevelDecorationV1*);
+
+static void hkStrawhatXdgDecoCtor(CXDGDecoration* thisptr, void* resPtr, wl_resource* toplevel) {
+    auto* rawRes = resPtr ? reinterpret_cast<SP<CZxdgToplevelDecorationV1>*>(resPtr)->get() : nullptr;
+    if (g_strawhatXdgDecoCtorHook && g_strawhatXdgDecoCtorHook->m_original)
+        ((origStrawhatXdgDecoCtor)g_strawhatXdgDecoCtorHook->m_original)(thisptr, resPtr, toplevel);
+    if (!thisptr || !toplevel)
+        return;
+    auto tl = CXDGToplevelResource::fromResource(toplevel);
+    if (!tl)
+        return;
+    const uintptr_t tlKey = (uintptr_t)tl.get();
+    g_strawhatTlToDeco[tlKey] = thisptr;
+    if (rawRes)
+        g_strawhatResToTl[(uintptr_t)rawRes] = tlKey;
+    g_strawhatTlDestroyListeners[tlKey] = tl->m_events.destroy.listen([tlKey] {
+        g_strawhatTlToDeco.erase(tlKey);
+        g_strawhatTlDestroyListeners.erase(tlKey);
+    });
+}
+
+static void hkStrawhatXdgDecoResDtor(CZxdgToplevelDecorationV1* thisptr) {
+    if (thisptr) {
+        const uintptr_t resKey = (uintptr_t)thisptr;
+        auto it = g_strawhatResToTl.find(resKey);
+        if (it != g_strawhatResToTl.end()) {
+            g_strawhatTlToDeco.erase(it->second);
+            g_strawhatResToTl.erase(it);
+        }
+    }
+    if (g_strawhatXdgDecoResDtorHook && g_strawhatXdgDecoResDtorHook->m_original)
+        ((origStrawhatXdgDecoResDtor)g_strawhatXdgDecoResDtorHook->m_original)(thisptr);
+}
 
 static bool isStrawhatCsdWindow(PHLWINDOW window) {
     if (!window)
         return true;
 
-    std::string app = window->metadata().appID();
-    std::transform(app.begin(), app.end(), app.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-    if (app == "com.obsproject.studio" || app == "obs" || app == "opencode" || app.rfind("ai.opencode.", 0) == 0)
+    // 1. XWayland (X11): respect standard _MOTIF_WM_HINTS (decorations == 0 -> client draws CSD)
+    if (window->backend().isX11())
+        return window->backend().traits().suggestsNoBorder;
+
+    // 2. Wayland: windows already mapped before plugin loaded mid-session keep SSD bars
+    if (!g_strawhatXdgDecoCtorHook || g_strawhatPreExistingWins.contains((uintptr_t)window.get()))
         return false;
 
-    const auto& backend = window->backend();
-    if (backend.traits().suggestsNoBorder)
+    // 3. Standard Wayland xdg-decoration-unstable-v1 protocol detection
+    auto surf = window->backend().surface();
+    if (!surf || !surf->m_role || surf->m_role->role() != SURFACE_ROLE_XDG_SHELL)
+        return false;
+    auto* xdgRole = static_cast<CXDGSurfaceRole*>(surf->m_role.get());
+    auto  xdgSurf = xdgRole ? xdgRole->m_xdgSurface.lock() : nullptr;
+    auto  tl      = xdgSurf ? xdgSurf->m_toplevel.lock() : nullptr;
+    if (!tl)
+        return false;
+
+    auto it = g_strawhatTlToDeco.find((uintptr_t)tl.get());
+    if (it == g_strawhatTlToDeco.end() || !it->second) {
+        // Client never bound zxdg_toplevel_decoration_v1 -> per Wayland spec, draws own CSD (GTK3/GTK4/libadwaita)
         return true;
-
-    static const char* kCsdExact[] = {
-        "code", "code-oss", "code-insiders", "code-url-handler", "vscodium", "codium",
-        "zen", "zen-browser", "app.zen_browser.zen",
-        "zed", "dev.zed.zed",
-        "steam", "lutris", "heroic",
-        "nautilus", "gedit", "bottles", "flatseal", "loupe", "evince", "papers",
-        "obsidian", "slack", "element", "signal",
-        "discord", "vesktop", "armcord", "webcord",
-        "linux-wallpaperengine",
-    };
-    for (const char* ex : kCsdExact) {
-        if (app == ex)
-            return true;
     }
+    // Client bound xdg_decoration: CLIENT_SIDE (1) -> own titlebar; unset (0) or SERVER_SIDE (2) -> SSD bar (− □ ×)
+    return it->second->mostRecentlyRequested == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+}
 
-    static const char* kCsdTokens[] = {
-        "brave", "firefox", "librewolf", "floorp", "waterfox",
-        "chromium", "google-chrome", "vivaldi", "opera", "microsoft-edge", "msedge",
-        "cursor", "windsurf", "spotify",
-        "org.telegram.", "org.gnome.", "gnome-", "org.cachyos.",
-    };
-    for (const char* tok : kCsdTokens) {
-        if (app.find(tok) != std::string::npos)
-            return true;
-    }
+static CFunctionHook* g_strawhatDragBeginHook = nullptr;
+using origStrawhatDragBegin = void (*)(void*, SP<Layout::ITarget>, eMouseBindMode, std::optional<Layout::eRectCorner>, bool);
 
-    const pid_t pid = backend.pid();
-    if (pid > 0) {
-        std::ifstream f("/proc/" + std::to_string(pid) + "/maps");
-        if (f.is_open()) {
-            bool hasQt = false;
-            bool hasStrictCsd = false;
-            bool hasElectron = false;
-            std::string line;
-            while (std::getline(f, line)) {
-                std::transform(line.begin(), line.end(), line.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-                if (line.find("libqt5") != std::string::npos || line.find("libqt6") != std::string::npos)
-                    hasQt = true;
-                if (line.find("libadwaita") != std::string::npos ||
-                    line.find("libhandy") != std::string::npos ||
-                    line.find("libxul") != std::string::npos ||
-                    line.find("/brave") != std::string::npos ||
-                    line.find("/chrome") != std::string::npos ||
-                    line.find("/vivaldi") != std::string::npos ||
-                    line.find("/opera") != std::string::npos ||
-                    line.find("/msedge") != std::string::npos) {
-                    hasStrictCsd = true;
-                    break;
-                }
-                if (line.find("chromium") != std::string::npos || line.find("electron") != std::string::npos)
-                    hasElectron = true;
-            }
-            if (hasStrictCsd || (hasElectron && !hasQt))
-                return true;
+static void hkStrawhatDragBegin(void* thisptr, SP<Layout::ITarget> target, eMouseBindMode mode, std::optional<Layout::eRectCorner> forcedEdge, bool exclusiveDeviceGrab) {
+    if (target) {
+        if (auto w = target->window()) {
+            if (Fullscreen::controller()->isFullscreen(w))
+                return;
         }
     }
-    return false;
+    if (g_strawhatDragBeginHook && g_strawhatDragBeginHook->m_original)
+        ((origStrawhatDragBegin)g_strawhatDragBeginHook->m_original)(thisptr, std::move(target), mode, forcedEdge, exclusiveDeviceGrab);
+}
+
+static void placeChildOrDraggedFloatingWindow(PHLWINDOW w) {
+    if (!w || !w->isFloating() || Fullscreen::controller()->isFullscreen(w) || !w->layoutTarget() || !g_pInputManager || !g_layoutManager)
+        return;
+    std::string app = w->metadata().appID();
+    std::transform(app.begin(), app.end(), app.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    if (app.rfind("steam_app", 0) == 0 || app == "gamescope")
+        return;
+
+    const bool btnHeld = g_pInputManager->m_focusHeldByButtons;
+    const pid_t pid = w->backend().pid();
+    bool hasSibling = false;
+    for (auto& other : Desktop::windowState()->windows()) {
+        if (!other || other == w || !other->backend().isMapped())
+            continue;
+        std::string otherApp = other->metadata().appID();
+        std::transform(otherApp.begin(), otherApp.end(), otherApp.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        if ((pid > 0 && other->backend().pid() == pid) || (!app.empty() && otherApp == app)) {
+            hasSibling = true;
+            break;
+        }
+    }
+    if (!btnHeld && !hasSibling)
+        return;
+
+    const auto mouse = g_pInputManager->getMouseCoordsInternal();
+    auto mon = w->m_monitor.lock();
+    const CBox usable = mon ? mon->logicalBoxMinusReserved() : CBox{0, 0, 1280, 800};
+    CBox cur = w->layoutTarget()->position();
+    if (cur.w < 40 || cur.h < 40)
+        return;
+    const double minX = usable.x + 6.0;
+    const double maxX = std::max(minX, usable.x + usable.w - cur.w - 6.0);
+    const double minY = usable.y + 30.0;
+    const double maxY = std::max(minY, usable.y + usable.h - cur.h - 6.0);
+    const double x = std::clamp(mouse.x - cur.w * 0.5, minX, maxX);
+    const double y = std::clamp(mouse.y - 18.0, minY, maxY);
+    g_layoutManager->setTargetGeom(CBox{x, y, cur.w, cur.h}, w->layoutTarget());
 }
 
 static bool g_strawhatDragActive = false;
@@ -705,7 +880,7 @@ static void hkStrawhatXwmClientMessage(void* thisptr, xcb_client_message_event_t
             auto w = findStrawhatX11Window(e->window);
             if (!w)
                 w = Desktop::focusState()->window();
-            if (w && w->backend().isMapped() && g_layoutManager && w->layoutTarget()) {
+            if (w && w->backend().isMapped() && !Fullscreen::controller()->isFullscreen(w) && g_layoutManager && w->layoutTarget()) {
                 Desktop::focusState()->fullWindowFocus(w, Desktop::FOCUS_REASON_CLICK);
                 if (dir == 8) {
                     g_layoutManager->beginDragTarget(w->layoutTarget(), MBIND_MOVE, std::nullopt, false);
@@ -766,12 +941,61 @@ init_repl = """static auto P5 = Event::bus()->m_events.config.reloaded.listen([&
     }
     static CHyprSignalListener s_destroyMinListener;
     s_destroyMinListener = Event::bus()->m_events.window.destroy.listen([](PHLWINDOWREF w) {
-        if (auto p = w.lock())
+        if (auto p = w.lock()) {
             g_strawhatMinListeners.erase((uintptr_t)p.get());
+            g_strawhatPreExistingWins.erase((uintptr_t)p.get());
+        }
     });
+    static CHyprSignalListener s_openPlaceListener;
+    s_openPlaceListener = Event::bus()->m_events.window.open.listen([](PHLWINDOW w) {
+        placeChildOrDraggedFloatingWindow(w);
+    });
+    static CHyprSignalListener s_fsRefocusListener;
+    s_fsRefocusListener = Event::bus()->m_events.window.fullscreen.listen([](PHLWINDOW) {
+        if (g_pInputManager)
+            g_pInputManager->refocus();
+    });
+    static CHyprSignalListener s_floatRefocusListener;
+    s_floatRefocusListener = Event::bus()->m_events.window.floating.listen([](PHLWINDOW) {
+        if (g_pInputManager)
+            g_pInputManager->refocus();
+    });
+    {
+        auto dragMatches = HyprlandAPI::findFunctionsByName(PHANDLE, "dragBegin");
+        for (const auto& m : dragMatches) {
+            if (m.demangled.find("CDragStateController::dragBegin") != std::string::npos) {
+                g_strawhatDragBeginHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkStrawhatDragBegin);
+                if (g_strawhatDragBeginHook)
+                    g_strawhatDragBeginHook->hook();
+                break;
+            }
+        }
+    }
+    {
+        auto xdgCtorMatches = HyprlandAPI::findFunctionsByName(PHANDLE, "CXDGDecoration");
+        for (const auto& m : xdgCtorMatches) {
+            if (m.demangled.find("CXDGDecoration::CXDGDecoration(") != std::string::npos) {
+                g_strawhatXdgDecoCtorHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkStrawhatXdgDecoCtor);
+                if (g_strawhatXdgDecoCtorHook)
+                    g_strawhatXdgDecoCtorHook->hook();
+                break;
+            }
+        }
+        auto xdgDtorMatches = HyprlandAPI::findFunctionsByName(PHANDLE, "CZxdgToplevelDecorationV1");
+        for (const auto& m : xdgDtorMatches) {
+            if (m.demangled.find("CZxdgToplevelDecorationV1::~CZxdgToplevelDecorationV1") != std::string::npos) {
+                g_strawhatXdgDecoResDtorHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkStrawhatXdgDecoResDtor);
+                if (g_strawhatXdgDecoResDtorHook)
+                    g_strawhatXdgDecoResDtorHook->hook();
+                break;
+            }
+        }
+    }
     for (auto& w : Desktop::windowState()->windows()) {
-        if (w && w->backend().isMapped())
+        if (w && w->backend().isMapped()) {
+            g_strawhatPreExistingWins.insert((uintptr_t)w.get());
             attachStrawhatMinimizeListener(w);
+        }
     }
 #ifndef NO_XWAYLAND
     {
@@ -800,6 +1024,22 @@ newwin_repl = """static void onNewWindow(PHLWINDOW window) {
 exit_anchor = '    Desktop::Rule::windowEffects()->unregisterEffect(g_pGlobalState->nobarRuleIdx);\n}'
 exit_repl = """    Desktop::Rule::windowEffects()->unregisterEffect(g_pGlobalState->nobarRuleIdx);
     g_strawhatMinListeners.clear();
+    if (g_strawhatXdgDecoCtorHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatXdgDecoCtorHook);
+        g_strawhatXdgDecoCtorHook = nullptr;
+    }
+    if (g_strawhatXdgDecoResDtorHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatXdgDecoResDtorHook);
+        g_strawhatXdgDecoResDtorHook = nullptr;
+    }
+    g_strawhatTlToDeco.clear();
+    g_strawhatResToTl.clear();
+    g_strawhatTlDestroyListeners.clear();
+    g_strawhatPreExistingWins.clear();
+    if (g_strawhatDragBeginHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatDragBeginHook);
+        g_strawhatDragBeginHook = nullptr;
+    }
 #ifndef NO_XWAYLAND
     if (g_strawhatXwmHook) {
         HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatXwmHook);
@@ -814,13 +1054,15 @@ if inc_anchor in main and init_anchor in main:
         main = main.replace(exit_anchor, exit_repl, 1)
     if newwin_anchor in main:
         main = main.replace(newwin_anchor, newwin_repl, 1)
-        print("    Патч автопропуска CSD-окон, минимизации CSD и XWayland move/resize применён.")
+        print("    Патч протокольной детекции CSD (xdg-decoration + _MOTIF_WM_HINTS), минимизации, fullscreen-drag-block, smart placement и refocus применён.")
     else:
-        print("    [!] Якорь onNewWindow не найден; патч CSD пропущен.")
+        print("    [!] Якорь onNewWindow не найден!")
+        sys.exit(1)
     open(main_path, "w", encoding="utf-8").write(main)
     print("    Патч DragController live snap-preview применён.")
 else:
-    print("    [!] Якоря main.cpp не совпали; патч drag preview пропущен.")
+    print("    [!] Якоря main.cpp не совпали!")
+    sys.exit(1)
 PY
 
     if make -C "${tmp_dir}/hyprbars" all >"${tmp_dir}/build.log" 2>&1 && [[ -f "${tmp_dir}/hyprbars/hyprbars.so" ]]; then

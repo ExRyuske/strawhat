@@ -62,9 +62,6 @@ pub struct WindowInfo {
 
 pub trait CompositorBackend {
     fn name(&self) -> &'static str;
-    fn has_native_titlebars(&self) -> bool {
-        false
-    }
     fn titlebar_inset_for_window(&self, _win: &WindowInfo) -> i32 {
         0
     }
@@ -106,6 +103,9 @@ pub trait CompositorBackend {
     }
     fn bring_window_to_top(&self, id: &str) -> Result<(), String> {
         self.focus_window(id)
+    }
+    fn clear_window_fullscreen(&self, _id: &str) -> Result<(), String> {
+        Ok(())
     }
     fn restore_minimized_window(&self, id: &str, target_workspace: &str) -> Result<(), String> {
         self.move_window_to_workspace(id, target_workspace, true)?;

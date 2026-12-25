@@ -1,6 +1,6 @@
 # strawhat
 
-Универсальный лёгкий демон и CLI-утилита на **Rust** для Wayland-композиторов (через стандартные Wayland-протоколы для других окружений).
+Универсальный лёгкий демон и CLI-утилита на **Rust** для Wayland-композиторов — постепенно вырастает из слоя UX поверх Hyprland в основу собственного Linux DE / оболочки рабочего стола.
 
 [English](README.md)
 
@@ -13,9 +13,9 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 ```
 
 Скрипт [install.sh](install.sh) автоматически:
-1. Устанавливает бинарник в `~/.local/bin/strawhat` (берёт свежую локальную сборку, бинарник рядом со скриптом или скачивает релиз `strawhat-linux-<arch>.tar.gz` с проверкой SHA-256; с `--from-source` принудительно собирает через `cargo build --release`).
+1. Устанавливает бинарник в `~/.local/bin/strawhat` (берёт свежую локальную сборку, бинарник рядом со скриптом или скачивает релиз `strawhat-linux-<arch>.tar.gz` с проверкой SHA-256; с `--from-source` собирает через `cargo build --release`).
 2. Скачивает мультиязычные нейросетевые модели **PP-OCRv5** (`eslav`, `latin`, `cjk`) в `~/.local/share/strawhat/ocr/`.
-3. На **Hyprland** в режиме `floating` компилирует нативный плагин **hyprbars** в `~/.local/lib/strawhat/hyprbars.so` (с векторными Cairo-иконками, точным таргетингом окна `%WIN%` и хуком `DragController` для живого превью Aero Snap) и отключает `suppress-maximize-events` в `windowrules.lua` (с бэкапом).
+3. На **Hyprland** в режиме `floating` компилирует пропатченный плагин **hyprbars** в `~/.local/lib/strawhat/hyprbars.so` (векторные Cairo-иконки `− □ ×`, точный `%WIN%`, живой Aero Snap через `DragController`, защита от перетаскивания полноэкранных окон `SUPER+ЛКМ/ПКМ`, исправление залипания кликов при потере фокуса/сворачивании, работа кнопок поверх fullscreen-окон вроде Citrix, умное размещение отделённых/дочерних плавающих панелей вроде OBS рядом с курсором и `refocus()` при переключении fullscreen/floating) и отключает `suppress-maximize-events` в `windowrules.lua` (с бэкапом).
 4. Применяет конфиг (`strawhat setup --apply`), перезагружает композитор и перезапускает демон.
 
 Опции: `--mode floating|tiling`, `--compositor NAME`, `--ocr-all` (добавить `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Переменная `STRAWHAT_REPO` переопределяет репозиторий (по умолчанию `ExRyuske/strawhat`).
@@ -26,113 +26,65 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh | bash -s -- --uninstall
 ```
 
-## Почему такая архитектура
+## Архитектура
 
-- **Минимум системных зависимостей**: статический musl-бинарник в релизах не привязан к GTK, Qt, `libwayland-client`, `libxkbcommon`, драйверам GPU или `libonnxruntime` — бинарник переживает обновления системы и композитора.
-- **Одинаковый внешний вид везде**: векторный UI рисуется через `tiny-skia` + `fontdue` со встроенными шрифтами `DejaVuSans` / `DejaVuSans-Bold` (латиница + кириллица) и автоматически подхватывает системную тему и акцентные цвета (`GTK4`/`GTK3` CSS включая `@import` от Noctalia/Matugen/Pywal, KDE `kdeglobals`, GNOME `gsettings`; отключается через `"follow_system_theme": false`).
-- **0% нагрузки и 0 МБ OCR-моделей в простое**: когда оверлей закрыт (и док скрыт), поверхности прозрачны и цикл событий спит в `poll()`. Нейросетевой OCR выполняется в короткоживущем подпроцессе `strawhat ocr-worker`.
-- **Стандартные протоколы Wayland**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1` (с фоллбэком на `zwlr_screencopy_manager_v1`), `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_manager_v1`, `ext_data_control_v1` (с фоллбэком на `zwlr_data_control_v1` и `wl-copy`), `ext_workspace_manager_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
+- **Минимум системных зависимостей**: ядро на чистом Rust без GTK, Qt, `libwayland-client`, `libxkbcommon`, GPU-драйверов и `libonnxruntime`.
+- **Единый стиль везде**: векторный UI на `tiny-skia` + `fontdue` со встроенными шрифтами `DejaVuSans` / `DejaVuSans-Bold` (латиница + кириллица, языки **Авто / EN / RU**) и автоматическим подхватом системной темы и акцента (`GTK4`/`GTK3` CSS включая Noctalia/Matugen/Pywal `@import`, KDE `kdeglobals`, GNOME `gsettings`).
+- **0% нагрузки в простое**: когда оверлеи и AI HUD закрыты, а док скрыт, поверхности уничтожаются и цикл событий спит в `poll()` (мгновенное пробуждение ИИ/голоса через `eventfd`). Тяжёлые модели (`PP-OCRv5`, `GigaAM v4`) и видео-обои работают в отдельных процессах, не раздувая RAM демона.
+- **Стандартные протоколы Wayland**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1` (`zwlr_screencopy_manager_v1`), `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_manager_v1`, `ext_data_control_v1` (`zwlr_data_control_v1` / `wl-copy`), `ext_workspace_manager_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `zwlr_virtual_pointer_manager_v1`, `zwp_virtual_keyboard_manager_v1`.
 
-## Реализованные функции
+## Возможности
 
-1. **`SUPER` — Обзор всех рабочих столов, окон, поиск и сетка приложений (как в GNOME)**
-   - Одиночный `SUPER`: открывает горизонтальную карусель **всех рабочих столов** (центральный стол + выглядывающие соседние с обоями и окнами внутри) и верхнюю полосу миниатюр всех столов с живыми превью окон.
-   - Переключение столов в Overview: клик по соседу / миниатюре, колесо мыши, `PageUp`/`PageDown` или стрелки `←`/`→`.
-   - Перетаскивание окон между рабочими столами (drag-and-drop мышью на соседний стол или миниатюру сверху).
-   - При выборе окна в Overview оверлей закрывается, а окно гарантированно поднимается поверх остальных и получает фокус.
-   - `SUPER + Tab` / `SUPER + Shift + Tab`: визуальный переключатель окон в стиле Windows (удерживайте `SUPER`, переключайте `Tab` / `Shift+Tab`, отпустите `SUPER` для перехода к окну).
-   - В нижней части **и на рабочем столе, и внутри Overview** встроена общая панель приложений (dock в стиле macOS/GNOME): закреплённые + открытые окна (с точками состояния), **перетаскивание для изменения порядка** (перетаскивание незакреплённого приложения в зону закреплённых закрепляет его на этом месте), кнопка 9 точек (`Приложения`), ПКМ-меню. На рабочем столе док **автоматически скрывается** (`dock_autohide: true`, `exclusive_zone = 0`), не отнимает место у окон и плавно появляется при подведении курсора к нижнему краю экрана (в Overview виден всегда, при перетаскивании окон и в полноэкранном режиме скрыт и не мешает direct scanout/VRR).
-   - Двойной `SUPER` (в пределах `double_tap_ms`, по умолчанию 450 мс) или кнопка 9 точек в доке: открывает сетку всех установленных `.desktop`-приложений с SVG/PNG-иконками. Правый клик по плитке открывает меню: закрепить/открепить или **скрыть в папку «Скрытые»**.
-   - Ввод текста (латиница/кириллица) прямо из Overview или App Grid ищет одновременно по **открытым окнам всех столов** и **установленным приложениям**; поддерживается `Ctrl+A` (в любой раскладке) для выделения всего текста.
-   - Интерфейс адаптируется под целый и дробный масштаб монитора (`wp_fractional_scale_v1` / ручной `ui_scale`) и оптимизирован под 3440×1440 (локальные маски карточек вместо полноэкранных, кэшированные фоны и слои скриншота, переиспользуемые буферы, vsync frame pacing).
-2. **Обычное плавающее управление окнами (как в Windows, без тайлинга)**
-   - По умолчанию (`--mode floating`) все новые окна открываются плавающими (`float = true`), включены прилипание к краям/окнам (`snap`), ресайз за границы, фокус по клику (`follow_mouse = 2`).
-   - На **Hyprland** (при установленном `hyprbars.so`) кнопки `−` свернуть, `□` развернуть/восстановить и `×` закрыть встраиваются **нативно в рамку самого окна** (с векторными Cairo-иконками, цветами системной темы, точным таргетингом окна `%WIN%`, исправленным хитбоксом и отступом заголовка при разворачивании). CSD-окна (Brave, Chromium, Electron, Firefox, GTK и др.) автоматически пропускаются по `suggestsNoBorder`, `appID` и `/proc/<pid>/maps`.
-   - `SUPER + ЛКМ / ПКМ` — перемещение и изменение размера окон. При перетаскивании любого плавающего окна к краю/углу экрана через `DragController` в `hyprbars` показывается живое полупрозрачное превью зоны Aero Snap во **все стороны**.
-   - `SUPER + ← / →` — Aero Snap на левую/правую половину экрана; `SUPER + ↑` — развернуть/восстановить; `SUPER + ↓` — восстановить размер или свернуть.
-   - Для возврата тайлинга используйте `strawhat setup --mode tiling --apply`.
-3. **`SUPER + колесо мыши` — плавный зум к курсору (как в KDE / macOS)**
-   - На **Hyprland** управляет нативным `cursor:zoom_factor` через Unix-сокет с `zoom_detached_camera = false` для плавного пропорционального панорамирования; **колесо вверх** приближает, **вниз** отдаляет, `SUPER + СКМ` сбрасывает масштаб в `1.0`. На Sway/Niri работает встроенный пропорциональный Wayland-магнайзер.
-4. **`SUPER + Shift + S` — скриншот с перетаскиваемой иконочной панелью (работает везде, включая Overview и fullscreen)**
-   - Захватывает экран (в том числе активный Overview/App Grid и полноэкранные приложения), позволяет выделить регион (или нажать `Enter` для всего экрана, `Esc`/ПКМ для отмены), сразу сохраняет PNG в `$XDG_PICTURES_DIR/Screenshots` и копирует в буфер обмена (`image/png`).
-   - Панель инструментов **перетаскивается** за левый 6-точечный хват, содержит только векторные иконки: область (`1`), OCR (`T`), перо (`2`), стрелка (`3`), рамка (`4`), маркер (`5`), 5 цветов, отмена (`Ctrl+Z`) и очистка рисунков.
-5. **`SUPER + Shift + T` — мультиязычный нейросетевой OCR (PP-OCRv5 на чистом Rust)**
-   - Мгновенно размораживает экран и запускает подпроцесс `strawhat ocr-worker` на движке `pure-onnx-ocr` (`tract-onnx`).
-   - Поддерживает **русский, украинский, белорусский, болгарский, английский, 32 европейских латинских языка, китайский, японский** (и опционально корейский через `--ocr-all`). При отсутствии моделей используется резервный `tesseract`.
-
-## Сборка и разработка
-
-```bash
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo build --release
-```
-
-## Настройка под композитор
-
-```bash
-# Предпросмотр сгенерированного конфига (по умолчанию Windows-режим floating)
-strawhat setup
-
-# Автоматически записать конфиг (делает бэкап основного файла)
-strawhat setup --apply
-
-# Тайлинг-режим вместо плавающих окон
-strawhat setup --mode tiling --apply
-```
-
-Поддерживаемые цели `--compositor`: `auto`, `hyprland-lua`, `hyprland-conf`, `sway`, `niri`, `kde`, `gnome`.
+1. **Обзор рабочих столов, сетка приложений, поиск и док (`SUPER`)**
+   - Цикл `SUPER`: **1-е нажатие** → Overview всех столов с живыми превью и перетаскиванием окон; **2-е нажатие** → сетка всех `.desktop`-приложений с 2D-навигацией стрелками (`←/→/↑/↓/PageUp/PageDown/Home/End`); **3-е нажатие** → возврат на рабочий стол.
+   - Повторный клик по кнопке 9 точек в доке возвращает прямо на рабочий стол; клик по пустому месту при открытой папке «Скрытые» закрывает только папку.
+   - Общий нижний док с перетаскиванием для сортировки, автоскрытием (`exclusive_zone = 0`), скрытием при перетаскивании окон и уничтожением в fullscreen для direct scanout / VRR.
+2. **Переключатели окон (`ALT + Tab` и `SUPER + ~`)**
+   - `ALT + Tab` / `ALT + Shift + Tab`: визуальный свитчер в стиле Windows с плотными отступами и кнопкой закрытия `×` на карточке.
+   - `SUPER + ~` / `SUPER + Shift + ~` (привязаны по физическому `code:49`, работают одинаково на EN `~` и RU `Ё`): переключение окон только **активного приложения** со счётчиком (`App (1/3)`).
+3. **Стабильное управление плавающими и оконными режимами**
+   - Правило `strawhat-float-default` применяется только к непустым классам (`^.+$`), не ломая XWayland drag/tooltip окна.
+   - При возврате в оконный/тайлинг-режим явно выставляются `follow_mouse = 1`, `float_switch_override_focus = 1` и `mouse_refocus = true`, чтобы окна продолжали нормально реагировать на клики.
+   - Протокольное определение CSD/SSD: **кнопки `− □ ×` определяются через `xdg-decoration-unstable-v1` (Wayland) и `_MOTIF_WM_HINTS` (XWayland)** без захардкоженного списка приложений (ручные исключения можно задать в `csd_skip_classes`).
+   - Защита от перетаскивания полноэкранных окон (`SUPER + ЛКМ/ПКМ`), сброс fullscreen при сворачивании (фикс для Citrix/wfica + OpenCode) и открытие дочерних/отделённых панелей (например, OBS) рядом с курсором, а не в центре экрана.
+4. **Совместимость с Wallpaper Engine (`linux-wallpaperengine`)**
+   - Весь рендеринг Wallpaper Engine (`Scene`, `Video`, `Web`, `Image`) выполняется исключительно через **`linux-wallpaperengine`** (установка: `strawhat wallpaper install-engine`) с автоматическим пробросом `--assets-dir`, `--fps`, `--volume`/`--silent`, `--scaling`, `--no-fullscreen-pause`, `--set-property` и `--screen-root` по мониторам.
+   - **Мост к `config.json` Steam Wallpaper Engine**: сканирует библиотеки Steam, переводит Proton-пути (`Z:\`, `C:\`), читает метаданные `project.json`, запускает официальный интерфейс Wallpaper Engine (`strawhat wallpaper ui`) и умеет автоматически синхронизировать изменения (`sync_steam_ui`).
+5. **ИИ-ассистент в стиле SkyDive (Computer Use, рисование на экране и GigaAM v4)**
+   - **Сквозной оверлей без input lag** (`strawhat-ai-overlay`, пустой `wl_region`, `KeyboardInteractivity::None`), полностью уничтожаемый в простое.
+   - **Зрение и виртуальные устройства ввода**: делает JPEG-скриншоты экрана, управляет виртуальной мышью и клавиатурой (`zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`, поддержка кириллицы/Unicode через буфер обмена) и **возвращает ваш курсор на место** (`restore_cursor: true`).
+   - **Рисование и HUD-текст вместо TTS**: подсветка областей, подчёркивания, стрелки, круги, свободные линии, заметки, отдельный курсор ИИ с пульсом клика и стеклянная карточка ответа.
+   - **Голос и Wake Word**: отдельный воркер **GigaAM v4** (`v4_ctc.int8.onnx` через `onnx-asr[cpu]`) с адаптивным RMS VAD и нечётким распознаванием ключевого слова (`strawhat`, `страухат`, `ассистент`, `эй ассистент`), либо `whisper-api`.
+   - **Любые провайдеры**: `openai`, `openai-compat` (OpenRouter/DeepSeek/vLLM/LiteLLM), `anthropic`, `gemini`, `ollama`, а также подписочные CLI (`codex-cli`, `claude-cli`, `gemini-cli`, `custom-cli`).
+6. **Настройки (4 вкладки) и локализация (`Авто | EN | RU`)**
+   - `strawhat settings [general|shortcuts|wallpapers|ai]`: **Общие** (язык и тумблеры всех изменений), **Горячие клавиши** (интерактивная запись), **Обои** (прослойка совместимости со Steam Wallpaper Engine — читает настройки прямо из `config.json` самого WE, автосинхронизация, запуск Steam UI, рендеринг через `linux-wallpaperengine`) и **ИИ-ассистент** (выпадающий список провайдеров, поля `Модель`, `Base URL`, скрываемый `API-ключ` с вставкой `Ctrl+V`, `CLI-команда`, ключевые слова, установка GigaAM v4).
+7. **Плавный зум к курсору (`SUPER + колесо`)**
+   - Мгновенный Lua-зум в Hyprland (`zoom_detached_camera = true`), `SUPER + СКМ` сбрасывает в `1.0`.
+8. **Скриншоты и нейросетевой OCR (`SUPER + Shift + S` / `SUPER + Shift + T`)**
+   - Перетаскиваемая иконочная панель с аннотациями и чистый Rust **PP-OCRv5** (`eslav`, `latin`, `cjk`, опционально `korean`) в подпроцессе `strawhat ocr-worker`.
 
 ## Основные команды CLI
 
 ```text
-strawhat daemon                          Запуск фонового демона
-strawhat super                           Обработка нажатия SUPER (1x Overview, 2x App Grid)
-strawhat overview                        Открыть обзор всех рабочих столов
-strawhat overview-ws <index>             Открыть обзор с фокусом на стол <index>
-strawhat apps                            Открыть сетку приложений
-strawhat switcher [next|prev] [--hold]   Переключение окон (как в Windows, SUPER+Tab)
-strawhat search <запрос>                 Открыть поиск с готовым запросом
-strawhat close                           Закрыть активный оверлей
-strawhat window <action>                 maximize|restore-or-minimize|minimize-active|minimize-id <addr>|maximize-id <addr>|close-id <addr>|snap-left|snap-right|snap-zone <zone>|snap-at-cursor|center|cycle|close
-strawhat drag-update <x> <y>             Обновить зону живого превью Aero Snap
-strawhat drag-end                        Завершить перетаскивание и применить snap
-strawhat zoom <in|out|reset>             Масштабирование к курсору
-strawhat screenshot [region|full|ocr]    Скриншот области, всего экрана или OCR
-strawhat ocr-full                        Распознать текст со всего экрана и скопировать в буфер
-strawhat ocr-install [default|all|...]   Скачать нейросетевые модели PP-OCRv5
-strawhat status                          JSON-статус демона и активных протоколов
+strawhat daemon                                      Запуск фонового демона (0% CPU в простое)
+strawhat super                                       Цикл SUPER (Overview -> App Grid -> закрыть)
+strawhat overview / overview-ws <index> / apps       Обзор столов или сетка приложений
+strawhat settings                                    Открыть настройки (4 вкладки)
+strawhat switcher [next|prev] [--hold] [--same-app]  Переключение окон (Alt+Tab или SUPER+~)
+strawhat app-switcher [next|prev] [--hold]           Переключение окон активного приложения
+strawhat search <запрос> / close                     Поиск или закрытие оверлея
+strawhat window <action>                             maximize|restore-or-minimize|minimize-active|minimize-id|maximize-id|close-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
+strawhat zoom <in|out|reset>                         Масштабирование к курсору
+strawhat screenshot [region|ocr|full]                Скриншот / аннотации / OCR
+strawhat ocr-full / ocr-install [default|all|...]    OCR всего экрана / установка PP-OCRv5
+strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Управление Wallpaper Engine через linux-wallpaperengine
+strawhat ai <toggle|ask|stop|clear|listen|annotate|status>  Управление ИИ-ассистентом
+strawhat voice <install|status|transcribe <wav>>     Установка и запуск GigaAM v4
 strawhat setup [--apply] [--compositor] [--mode floating|tiling]
-strawhat quit                            Остановить демон
-strawhat -V, --version                   Показать версию
+strawhat status / quit / -V, --version
 ```
 
-## Конфигурация
-
-Необязательный файл `~/.config/strawhat/config.json`:
-
-```json
-{
-  "double_tap_ms": 450,
-  "animation_ms": 170,
-  "zoom_step": 1.18,
-  "zoom_max": 6.0,
-  "screenshot_dir": null,
-  "show_notifications": true,
-  "window_mode": "floating",
-  "wallpaper_path": null,
-  "snap_gap": 4,
-  "window_titlebar": true,
-  "ocr_langs": "auto",
-  "dock_enabled": true,
-  "dock_autohide": true,
-  "pinned_apps": [],
-  "hidden_apps": [],
-  "ui_scale": null,
-  "follow_system_theme": true
-}
-```
+Поддерживаемые цели `--compositor`: `auto`, `hyprland-lua`, `hyprland-conf`, `sway`, `niri`, `kde`, `gnome`.
 
 ## Лицензия
 

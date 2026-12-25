@@ -10,15 +10,16 @@ pub(super) enum CallbackKind {
 pub(super) enum FracScaleTarget {
     Overlay,
     Dock,
-    Titlebar,
+    AiOverlay,
+    AiPrompt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PointerSurface {
     None,
     Overlay,
-    Titlebar,
     Dock,
+    AiPrompt,
 }
 
 pub(super) struct OutputEntry {
@@ -245,18 +246,6 @@ impl LayerSurfaceBuf {
         self.layer.destroy();
         self.surface.destroy();
     }
-}
-
-pub(super) struct TitlebarDrag {
-    pub(super) window: WindowInfo,
-    pub(super) grab_dx: i32,
-    pub(super) grab_dy: i32,
-    pub(super) start_gx: i32,
-    pub(super) start_gy: i32,
-    pub(super) dragging: bool,
-    pub(super) torn_off: bool,
-    pub(super) last_move: Instant,
-    pub(super) snap_zone: Option<SnapState>,
 }
 
 pub(super) struct MagnifierState {

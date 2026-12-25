@@ -78,6 +78,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppState {
                 "zwlr_data_control_manager_v1" => {
                     state.wlr_data_mgr = Some(registry.bind(name, version.min(2), qh, ()));
                 }
+                "zwlr_virtual_pointer_manager_v1" => {
+                    state.vp_mgr = Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                "zwp_virtual_keyboard_manager_v1" => {
+                    state.vk_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
                 _ => {}
             }
         }
@@ -140,11 +146,6 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for AppState {
                         ov.buffers.release(idx);
                     }
                 }
-                BufferSlot::Titlebar(idx) => {
-                    if let Some(tb) = &mut state.titlebar_surf {
-                        tb.buffers.release(idx);
-                    }
-                }
                 BufferSlot::SnapPreview(idx) => {
                     if let Some(sp) = &mut state.snap_preview {
                         sp.buffers.release(idx);
@@ -153,6 +154,16 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for AppState {
                 BufferSlot::Dock(idx) => {
                     if let Some(d) = &mut state.dock_surf {
                         d.buffers.release(idx);
+                    }
+                }
+                BufferSlot::AiOverlay(idx) => {
+                    if let Some(a) = &mut state.ai_overlay_surf {
+                        a.buffers.release(idx);
+                    }
+                }
+                BufferSlot::AiPrompt(idx) => {
+                    if let Some(a) = &mut state.ai_prompt_surf {
+                        a.buffers.release(idx);
                     }
                 }
                 BufferSlot::Capture => {}
@@ -241,14 +252,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 state.pointer_x = surface_x as f32;
                 state.pointer_y = surface_y as f32;
                 if state
-                    .titlebar_surf
-                    .as_ref()
-                    .map(|t| t.surface == surface)
-                    .unwrap_or(false)
-                {
-                    state.pointer_surface = PointerSurface::Titlebar;
-                    state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
-                } else if state
                     .dock_surf
                     .as_ref()
                     .map(|d| d.surface == surface)
@@ -263,6 +266,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                     } else {
                         state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
                     }
+                } else if state
+                    .ai_prompt_surf
+                    .as_ref()
+                    .map(|p| p.surface == surface)
+                    .unwrap_or(false)
+                {
+                    state.pointer_surface = PointerSurface::AiPrompt;
+                    state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
                 } else if state
                     .overlay
                     .as_ref()
@@ -299,22 +310,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         state.needs_redraw = true;
                     }
                 }
-                if state.titlebar_drag.is_none() {
-                    if state.pointer_surface == PointerSurface::Titlebar {
-                        if let Some(st) = &mut state.titlebar_state {
-                            if st.hover.take().is_some() {
-                                state.render_titlebar(qh);
-                            }
-                        }
-                    } else if state.pointer_surface == PointerSurface::Dock {
-                        state.dock_hovered = false;
-                        if state.dock_state.set_hover(None) {
-                            state.render_dock(qh);
-                        }
-                        state.dock_schedule_hide();
+                if state.pointer_surface == PointerSurface::Dock {
+                    state.dock_hovered = false;
+                    if state.dock_state.set_hover(None) {
+                        state.render_dock(qh);
                     }
-                    state.pointer_surface = PointerSurface::None;
+                    state.dock_schedule_hide();
                 }
+                state.pointer_surface = PointerSurface::None;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -323,10 +326,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
             } => {
                 state.pointer_x = surface_x as f32;
                 state.pointer_y = surface_y as f32;
-                if state.pointer_surface == PointerSurface::Titlebar
-                    || state.titlebar_drag.is_some()
-                {
-                    state.handle_titlebar_motion(surface_x as f32, surface_y as f32, qh);
+                if state.pointer_surface == PointerSurface::AiPrompt {
+                    state.handle_ai_prompt_motion(surface_x as f32, surface_y as f32);
                     return;
                 }
                 if state.pointer_surface == PointerSurface::Dock {
@@ -462,10 +463,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                             st.hover = hov.clone();
                             state.needs_redraw = true;
                         }
-                        let shape = if hov.is_some() {
-                            wp_cursor_shape_device_v1::Shape::Pointer
-                        } else {
-                            wp_cursor_shape_device_v1::Shape::Default
+                        let shape = match hov {
+                            Some(SettingsHit::AiTextField(_)) => {
+                                wp_cursor_shape_device_v1::Shape::Text
+                            }
+                            Some(_) => wp_cursor_shape_device_v1::Shape::Pointer,
+                            None => wp_cursor_shape_device_v1::Shape::Default,
                         };
                         state.set_cursor_shape(shape);
                     }
@@ -483,10 +486,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 ..
             } => {
                 let pressed = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                if state.pointer_surface == PointerSurface::Titlebar
-                    || state.titlebar_drag.is_some()
-                {
-                    state.handle_titlebar_button(button, pressed, qh);
+                if state.pointer_surface == PointerSurface::AiPrompt {
+                    state.handle_ai_prompt_button(button, pressed);
                     return;
                 }
                 if state.pointer_surface == PointerSurface::Dock {
@@ -502,6 +503,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
             } => {
                 if let ActiveMode::Settings(st) = &mut state.active_mode {
                     if axis == wl_pointer::Axis::VerticalScroll {
+                        st.open_dropdown = None;
                         let ov_scale = state.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
                         st.scroll_by((value as f32) * 2.5 * ov_scale);
                         state.needs_redraw = true;
@@ -612,6 +614,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                     }
                     return;
                 }
+                if state.ai.hud.prompt_open && matches!(state.active_mode, ActiveMode::None) {
+                    if let Some(action) = state.kb.on_key(key, pressed) {
+                        state.handle_ai_prompt_key(action);
+                    }
+                    return;
+                }
                 if let Some(action) = state.kb.on_key(key, pressed) {
                     state.pending_actions.push(action);
                 }
@@ -657,21 +665,6 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for AppState {
                     }
                     state.needs_redraw = true;
                 } else if state
-                    .titlebar_surf
-                    .as_ref()
-                    .map(|t| &t.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(tb) = &mut state.titlebar_surf {
-                        if width > 0 {
-                            tb.logical_w = width;
-                        }
-                        if height > 0 {
-                            tb.logical_h = height;
-                        }
-                        tb.configured = true;
-                    }
-                } else if state
                     .snap_preview
                     .as_ref()
                     .map(|s| &s.layer == surface)
@@ -701,6 +694,38 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for AppState {
                         }
                         d.configured = true;
                     }
+                } else if state
+                    .ai_overlay_surf
+                    .as_ref()
+                    .map(|a| &a.layer == surface)
+                    .unwrap_or(false)
+                {
+                    if let Some(a) = &mut state.ai_overlay_surf {
+                        if width > 0 {
+                            a.logical_w = width;
+                        }
+                        if height > 0 {
+                            a.logical_h = height;
+                        }
+                        a.configured = true;
+                    }
+                    state.ai_overlay_dirty = true;
+                } else if state
+                    .ai_prompt_surf
+                    .as_ref()
+                    .map(|a| &a.layer == surface)
+                    .unwrap_or(false)
+                {
+                    if let Some(a) = &mut state.ai_prompt_surf {
+                        if width > 0 {
+                            a.logical_w = width;
+                        }
+                        if height > 0 {
+                            a.logical_h = height;
+                        }
+                        a.configured = true;
+                    }
+                    state.ai_overlay_dirty = true;
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
@@ -712,15 +737,6 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for AppState {
                 {
                     if let Some(ov) = &mut state.overlay {
                         ov.closed_by_compositor = true;
-                    }
-                } else if state
-                    .titlebar_surf
-                    .as_ref()
-                    .map(|t| &t.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(tb) = &mut state.titlebar_surf {
-                        tb.closed_by_compositor = true;
                     }
                 } else if state
                     .snap_preview
@@ -738,6 +754,23 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for AppState {
                     if let Some(d) = &mut state.dock_surf {
                         d.closed_by_compositor = true;
                     }
+                } else if state
+                    .ai_overlay_surf
+                    .as_ref()
+                    .map(|a| &a.layer == surface)
+                    .unwrap_or(false)
+                {
+                    if let Some(a) = &mut state.ai_overlay_surf {
+                        a.closed_by_compositor = true;
+                    }
+                } else if state
+                    .ai_prompt_surf
+                    .as_ref()
+                    .map(|a| &a.layer == surface)
+                    .unwrap_or(false)
+                {
+                    state.ai.hud.prompt_open = false;
+                    state.ai_prompt_surf = None;
                 }
             }
             _ => {}
@@ -773,11 +806,19 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, FracScaleTarget> for 
                         }
                     }
                 }
-                FracScaleTarget::Titlebar => {
-                    if let Some(tb) = &mut state.titlebar_surf {
-                        if (tb.scale_num - s).abs() > 0.01 {
-                            tb.scale_num = s;
-                            state.titlebar_dirty = true;
+                FracScaleTarget::AiOverlay => {
+                    if let Some(a) = &mut state.ai_overlay_surf {
+                        if (a.scale_num - s).abs() > 0.01 {
+                            a.scale_num = s;
+                            state.ai_overlay_dirty = true;
+                        }
+                    }
+                }
+                FracScaleTarget::AiPrompt => {
+                    if let Some(a) = &mut state.ai_prompt_surf {
+                        if (a.scale_num - s).abs() > 0.01 {
+                            a.scale_num = s;
+                            state.ai_overlay_dirty = true;
                         }
                     }
                 }
@@ -1191,3 +1232,7 @@ delegate_noop!(AppState: ignore ext_data_control_offer_v1::ExtDataControlOfferV1
 delegate_noop!(AppState: ignore zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
 delegate_noop!(AppState: ignore zwlr_data_control_offer_v1::ZwlrDataControlOfferV1);
 delegate_noop!(AppState: ignore ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1);
+delegate_noop!(AppState: ignore wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+delegate_noop!(AppState: ignore wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+delegate_noop!(AppState: ignore wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+delegate_noop!(AppState: ignore wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
